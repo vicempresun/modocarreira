@@ -28,6 +28,7 @@ const state = {
   catalogSeasons: [],
   selectableClubs: [],
   selectedSeasonId: "",
+  standings: null,
   pickerError: "",
   screen: "auth",
   authMode: "login",
@@ -36,10 +37,15 @@ const state = {
   calendar: null,
   finance: null,
   coach: null,
+  world: null,
   market: null,
   academy: null,
+  retirement: null,
+  retiringPlayerId: null,
   scoutingProspectId: null,
   friendlySetup: null,
+  loans: null,
+  loanSaving: false,
   friendlyScheduling: false,
   bTeam: null,
   bTeamSaving: false,
@@ -47,6 +53,8 @@ const state = {
   marketSavingPlayerId: null,
   marketInterest: {},
   marketEvaluatingPlayerId: null,
+  marketOfferSavingPlayerId: null,
+  marketOfferResults: {},
   lineup: null,
   lineupSaving: false,
   tactics: null,
@@ -404,12 +412,16 @@ async function openCareer(slot) {
   state.selectedSave = state.saves.find((save) => save.slot === slot);
   if (!state.selectedSave) return;
   state.calendar = null;
+  state.standings = null;
   state.finance = null;
   state.coach = null;
+  state.world = null;
   state.market = null;
   state.academy = null;
   state.scoutingProspectId = null;
   state.friendlySetup = null;
+  state.loans = null;
+  state.loanSaving = false;
   state.friendlyScheduling = false;
   state.bTeam = null;
   state.bTeamSaving = false;
@@ -417,6 +429,10 @@ async function openCareer(slot) {
   state.marketSavingPlayerId = null;
   state.marketInterest = {};
   state.marketEvaluatingPlayerId = null;
+  state.marketOfferSavingPlayerId = null;
+  state.marketOfferResults = {};
+  state.retirement = null;
+  state.retiringPlayerId = null;
   state.lineup = null;
   state.lineupSaving = false;
   state.tactics = null;
@@ -425,26 +441,34 @@ async function openCareer(slot) {
   state.screen = "career";
   render();
   try {
-    const [calendarData, financeData, coachData, marketData, academyData, friendlyData, bTeamData, lineupData, tacticsData] = await Promise.all([
+    const [calendarData, standingsData, financeData, coachData, worldData, marketData, academyData, retirementData, friendlyData, bTeamData, lineupData, tacticsData, loansData] = await Promise.all([
       request(`/api/saves/${slot}/calendar`),
+      request(`/api/saves/${slot}/standings`),
       request(`/api/saves/${slot}/finance`),
       request(`/api/saves/${slot}/coach`),
+      request(`/api/saves/${slot}/world`),
       request(`/api/saves/${slot}/market`),
       request(`/api/saves/${slot}/academy`),
+      request(`/api/saves/${slot}/retirement`),
       request(`/api/saves/${slot}/friendlies`),
       request(`/api/saves/${slot}/b-team`),
       request(`/api/saves/${slot}/lineup`),
       request(`/api/saves/${slot}/tactics`),
+      request(`/api/saves/${slot}/loans`),
     ]);
     state.calendar = calendarData.calendar;
+    state.standings = standingsData.standings;
     state.finance = financeData.finance;
     state.coach = coachData.coach;
+    state.world = worldData.world;
     state.market = marketData.market;
     state.academy = academyData.academy;
+    state.retirement = retirementData.retirement;
     state.friendlySetup = friendlyData.friendlies;
     state.bTeam = bTeamData.b_team;
     state.lineup = lineupData.lineup;
     state.tactics = tacticsData.tactics;
+    state.loans = loansData.loans;
     render();
   } catch (error) {
     showNotice(error.message, "error");
@@ -475,6 +499,12 @@ async function toggleMarketTarget(playerId) {
   render();
   try {
     const slot = state.selectedSave.slot;
+    const previousValues = new Map(
+      state.market.shortlist.map((player) => [
+        player.player_id,
+        player.simulated_market_value,
+      ]),
+    );
     const response = isShortlisted
       ? await request(
         `/api/saves/${slot}/market/shortlist/${encodeURIComponent(playerId)}`,
@@ -485,7 +515,15 @@ async function toggleMarketTarget(playerId) {
         body: JSON.stringify({ player_id: playerId }),
       });
     state.market.shortlist_ids = response.shortlist_ids;
-    state.market.shortlist = response.shortlist;
+    state.market.shortlist = response.shortlist.map((player) => ({
+      ...player,
+      simulated_market_value:
+        player.simulated_market_value
+        || state.market.players.find(
+          (candidate) => candidate.player_id === player.player_id,
+        )?.simulated_market_value
+        || previousValues.get(player.player_id),
+    }));
     state.marketSavingPlayerId = null;
     render();
   } catch (error) {
@@ -513,6 +551,50 @@ async function evaluateMarketInterest(playerId) {
   }
 }
 
+async function submitMarketOffer(playerId, form) {
+  if (!state.selectedSave || !playerId || state.marketOfferSavingPlayerId) return;
+  const formData = new FormData(form);
+  const offeredPlayerId = String(formData.get("offered_player_id") || "");
+  const cashOffer = Number(formData.get("cash_offer_millions") || 0);
+  state.marketOfferSavingPlayerId = playerId;
+  render();
+  try {
+    const slot = state.selectedSave.slot;
+    const response = await request(`/api/saves/${slot}/market/proposals`, {
+      method: "POST",
+      body: JSON.stringify({
+        target_player_id: playerId,
+        offered_player_id: offeredPlayerId || null,
+        cash_offer_millions: cashOffer,
+        idempotency_key: crypto.randomUUID(),
+      }),
+    });
+    const proposal = response.proposal;
+    state.marketOfferResults[playerId] = proposal;
+    if (proposal.status === "ACCEPTED") {
+      const query = encodeURIComponent(state.marketQuery);
+      const [marketData, lineupData, calendarData] = await Promise.all([
+        request(`/api/saves/${slot}/market?q=${query}`),
+        request(`/api/saves/${slot}/lineup`),
+        request(`/api/saves/${slot}/calendar`),
+      ]);
+      state.market = marketData.market;
+      state.lineup = lineupData.lineup;
+      state.calendar = calendarData.calendar;
+    }
+    state.marketOfferSavingPlayerId = null;
+    state.notice = proposal.status === "ACCEPTED"
+      ? "Proposta aceita; elencos atualizados. A parcela em dinheiro é apenas estimada."
+      : proposal.status === "PLAYER_DECLINED"
+        ? "O clube aceitou o pacote, mas o atleta não demonstrou interesse suficiente."
+        : "Proposta recusada pelo clube vendedor.";
+    render();
+  } catch (error) {
+    state.marketOfferSavingPlayerId = null;
+    showNotice(error.message, "error");
+  }
+}
+
 async function scoutYouthProspect(prospectId) {
   if (!state.selectedSave || !prospectId || state.scoutingProspectId) return;
   state.scoutingProspectId = prospectId;
@@ -533,6 +615,45 @@ async function scoutYouthProspect(prospectId) {
     state.noticeKind = "error";
   } finally {
     state.scoutingProspectId = null;
+    render();
+  }
+}
+
+async function retirePlayer(playerId) {
+  if (
+    !state.selectedSave
+    || !playerId
+    || state.retiringPlayerId
+    || !window.confirm("A aposentadoria é definitiva nesta carreira. Confirmar?")
+  ) return;
+  const slot = state.selectedSave.slot;
+  state.retiringPlayerId = playerId;
+  render();
+  try {
+    const response = await request(`/api/saves/${slot}/retirement`, {
+      method: "POST",
+      body: JSON.stringify({ player_id: playerId }),
+    });
+    const [calendarData, retirementData, lineupData, bTeamData, friendlyData] = await Promise.all([
+      request(`/api/saves/${slot}/calendar`),
+      request(`/api/saves/${slot}/retirement`),
+      request(`/api/saves/${slot}/lineup`),
+      request(`/api/saves/${slot}/b-team`),
+      request(`/api/saves/${slot}/friendlies`),
+    ]);
+    state.calendar = calendarData.calendar;
+    state.retirement = retirementData.retirement;
+    state.lineup = lineupData.lineup;
+    state.bTeam = bTeamData.b_team;
+    state.friendlySetup = friendlyData.friendlies;
+    const reaction = response.retirement.fan_reaction.toLowerCase();
+    state.notice = `Aposentadoria registrada. Reação simulada da torcida: ${reaction}.`;
+    state.noticeKind = "success";
+  } catch (error) {
+    state.notice = error.message;
+    state.noticeKind = "error";
+  } finally {
+    state.retiringPlayerId = null;
     render();
   }
 }
@@ -582,6 +703,48 @@ async function scheduleFriendly(event) {
   }
 }
 
+async function schedulePlayerLoan(event) {
+  event.preventDefault();
+  if (!state.selectedSave || state.loanSaving) return;
+  const form = new FormData(event.currentTarget);
+  state.loanSaving = true;
+  render();
+  try {
+    const slot = state.selectedSave.slot;
+    await request(`/api/saves/${slot}/loans`, {
+      method: "POST",
+      body: JSON.stringify({
+        player_id: String(form.get("player_id") || ""),
+        destination_club_id: String(form.get("destination_club_id") || ""),
+        end_date: String(form.get("end_date") || ""),
+      }),
+    });
+    await openCareer(slot);
+    showNotice("Empréstimo registrado sem taxa ou efeito financeiro.");
+  } catch (error) {
+    state.loanSaving = false;
+    showNotice(error.message, "error");
+  }
+}
+
+async function decidePlayerLoan(playerId, decision) {
+  if (!state.selectedSave || state.loanSaving) return;
+  const slot = state.selectedSave.slot;
+  state.loanSaving = true;
+  render();
+  try {
+    await request(`/api/saves/${slot}/loans/decision`, {
+      method: "POST",
+      body: JSON.stringify({ player_id: playerId, decision }),
+    });
+    await openCareer(slot);
+    showNotice("Decisão do empréstimo registrada.");
+  } catch (error) {
+    state.loanSaving = false;
+    showNotice(error.message, "error");
+  }
+}
+
 function formatCareerDate(value) {
   const [year, month, day] = value.split("-").map(Number);
   return new Intl.DateTimeFormat("pt-BR", {
@@ -623,6 +786,17 @@ function formatFinanceValue(metric) {
   }).format(metric.value);
 }
 
+function formatPrizeEstimate(prize) {
+  if (!prize || typeof prize.amount !== "number" || !prize.currency) {
+    return "—";
+  }
+  return new Intl.NumberFormat("pt-BR", {
+    style: "currency",
+    currency: prize.currency,
+    maximumFractionDigits: 0,
+  }).format(prize.amount);
+}
+
 function confidenceLabel(confidence) {
   return ({
     audited: "Auditado",
@@ -648,14 +822,31 @@ function eventLabel(event) {
     DAY_PROCESSED: "Dia simulado",
     FIXTURE: "Partida",
     MATCH_RESULT: "Resultado final",
+    COMPETITION_PRIZE_ESTIMATE: "Premiação estimada",
+    SEASON_AWARDS: "Premiações individuais",
     TRAINING: "Treino",
+    PLAYER_RETIRED: "Atleta se aposenta",
     COACH_APPOINTED: "Mudança de treinador (registro anterior)",
     AI_COACH_REPLACED: "Clube da IA troca o treinador",
+    AI_COACH_MOVED: "Treinador da IA muda de clube",
+    WORLD_NEWS: "Notícia do mundo da carreira",
+    WORLD_SWAP: "Troca de jogadores da IA",
+    PLAYER_LOANED: "Empréstimo de jogador",
+    LOAN_DECISION: "Decisão sobre empréstimo",
+    TRANSFER_PROPOSAL: "Proposta de contratação",
   };
   return event.payload?.title || labels[event.event_type] || event.event_type.replaceAll("_", " ");
 }
 
 function coachEventSummary(event) {
+  const report = event.event_type === "MATCH_RESULT"
+    ? event.payload?.post_match_report
+    : null;
+  const reportSummary = report?.summary || "";
+  if (event.event_type === "COMPETITION_PRIZE_ESTIMATE") {
+    const prize = formatPrizeEstimate(event.payload?.prize);
+    return `${event.payload?.finish_position}º lugar · ${prize}; estimativa de gameplay, não creditada ao caixa.`;
+  }
   if (event.event_type === "AI_COACH_REPLACED") {
     const clubName = state.clubs.find((club) => club.id === event.payload?.club_id)
       ?.name || event.payload?.club_id || "Clube da IA";
@@ -664,8 +855,37 @@ function coachEventSummary(event) {
   if (event.event_type === "COACH_APPOINTED") {
     return "Registro legado de nomeação; perfis atuais da sua equipe não são simulados.";
   }
+  if (event.event_type === "AI_COACH_MOVED") {
+    return `${event.payload?.from_club_name || "Clube de origem"} → ${event.payload?.to_club_name || "novo clube"}; movimentação simulada da IA.`;
+  }
+  if (event.event_type === "WORLD_TRANSFER") {
+    return `Mudança entre elencos simulada; eventual taxa é estimada e não é creditada a nenhum caixa.`;
+  }
+  if (event.event_type === "WORLD_SWAP") {
+    const players = event.payload?.players || [];
+    const playerMoves = players.map((player) => (
+      `${player.player_name}: ${player.from_club_name} → ${player.to_club_name}`
+    )).join("; ");
+    const balance = formatMillions(Number(
+      event.payload?.estimated_balance_millions || 0,
+    ));
+    return `${playerMoves || "Troca entre clubes da IA"}; equilíbrio estimado R$ ${balance} mi, sem efeito no caixa.`;
+  }
+  if (event.event_type === "TRANSFER_PROPOSAL") {
+    const proposal = event.payload || {};
+    const status = proposal.status === "ACCEPTED"
+      ? "aceita"
+      : proposal.status === "PLAYER_DECLINED"
+        ? "recusada pelo atleta"
+        : "recusada pelo clube";
+    const outgoing = proposal.offered_player_name
+      ? ` + ${proposal.offered_player_name}`
+      : "";
+    return `Proposta ${status} por ${proposal.target_player_name}${outgoing}; pacote estimado R$ ${formatMillions(Number(proposal.package_value_millions || 0))} mi. ${proposal.cash_effect ? "Efeito financeiro registrado." : "Sem débito no caixa."}`;
+  }
   const coaches = event.payload?.coaches_used;
-  if (event.event_type !== "MATCH_RESULT" || !coaches) return "";
+  if (event.event_type !== "MATCH_RESULT") return reportSummary;
+  if (!coaches) return reportSummary;
   const describe = (side, clubId) => {
     const coach = coaches[side];
     const clubName = state.clubs.find((club) => club.id === clubId)?.name
@@ -698,11 +918,84 @@ function coachEventSummary(event) {
   const revenueSummary = revenue?.origin === "USER_ESTIMATE"
     ? `Renda bruta estimada pelo usuário: R$ ${Number(revenue.amount_brl).toLocaleString("pt-BR")}; não creditada ao caixa.`
     : "";
+  const penaltySummary = (event.payload.penalty_events || [])
+    .map((penalty) => {
+      const clubName = state.clubs.find((club) => club.id === penalty.club_id)
+        ?.name || penalty.club_id || "Equipe";
+      return `Pênalti para ${clubName} aos ${penalty.minute}′: ${penalty.converted ? "convertido" : "defendido/perdido"}.`;
+    })
+    .join(" ");
   return [
     `Treinadores simulados — ${home}; ${away}. Impacto não calibrado.`,
+    reportSummary,
     conditionSummary,
     revenueSummary,
+    penaltySummary,
   ].filter(Boolean).join(" ");
+}
+
+function renderMatchReport(event) {
+  const report = event.payload?.post_match_report;
+  if (event.event_type !== "MATCH_RESULT" || !report?.teams) return "";
+  const labels = {
+    left: "esquerda",
+    center: "centro",
+    right: "direita",
+  };
+  const teamRows = Object.values(report.teams).map((team) => {
+    const standouts = (team.standouts || [])
+      .map((player) => `${player.name} (${player.rating})`)
+      .join(", ") || "sem destaque individual";
+    const difficulties = (team.difficulties || [])
+      .map((player) => `${player.name} (${player.rating})`)
+      .join(", ") || "sem dados individuais";
+    const sector = team.vulnerable_sector
+      ? `${labels[team.vulnerable_sector] || team.vulnerable_sector} (${team.defensive_sector_shots_allowed[team.vulnerable_sector]} chutes)`
+      : "não identificado";
+    return `<section class="match-report-team">
+      <strong>${escapeHTML(team.club_name)}</strong>
+      <span>Posse ${escapeHTML(team.possession_pct)}% · Finalizações ${escapeHTML(team.shots)} (${escapeHTML(team.shots_on_target)} no alvo) · xG ${escapeHTML(team.xg)}</span>
+      <span>Chances claras: ${escapeHTML(team.clear_chances_created)} criadas, ${escapeHTML(team.clear_chances_missed)} desperdiçadas · Defesa: ${escapeHTML(team.shots_allowed)} finalizações e xG ${escapeHTML(team.xg_allowed)} cedidos; setor mais explorado: ${escapeHTML(sector)}.</span>
+      <span>Eficiência ${escapeHTML(team.strategy.style)} / ${escapeHTML(team.strategy.formation)}: ${escapeHTML(team.strategy.shots_per_possession)} finalizações por posse, ${escapeHTML(team.strategy.xg_per_shot)} xG por finalização.</span>
+      <span>Destaques: ${escapeHTML(standouts)}. Dificuldades: ${escapeHTML(difficulties)}.</span>
+    </section>`;
+  }).join("");
+  return `<details class="match-report">
+    <summary>Análise pós-jogo · comissão técnica</summary>
+    <p>${escapeHTML(report.summary)}</p>
+    ${teamRows}
+    <small>${escapeHTML(report.clear_chance_definition)} Estatísticas geradas pela partida simulada; modelo não calibrado.</small>
+  </details>`;
+}
+
+function awardCategoryLabel(category) {
+  return ({
+    BEST_PLAYER: "Melhor jogador",
+    BEST_GOALKEEPER: "Melhor goleiro",
+    BEST_DEFENDER: "Melhor defensor",
+    BEST_MIDFIELDER: "Melhor meio-campista",
+    BEST_ATTACKER: "Melhor atacante",
+    BREAKTHROUGH_PLAYER: "Revelação",
+    TOP_SCORER: "Artilheiro",
+    ASSIST_LEADER: "Líder de assistências",
+    TEAM_OF_SEASON: "Seleção da temporada",
+    BEST_COACH: "Melhor treinador",
+  })[category] || category.replaceAll("_", " ");
+}
+
+function formatMillions(value) {
+  return new Intl.NumberFormat("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function formatSimulatedMarketValue(value) {
+  if (!value || typeof value.market_value_millions !== "number") return "";
+  const amount = formatMillions(value.market_value_millions);
+  const change = Number(value.change_percent) || 0;
+  const trend = `${change > 0 ? "+" : ""}${change.toFixed(1)}%`;
+  return `Valor estimado: R$ ${amount} mi · ${trend} desde o início`;
 }
 
 function renderCareer() {
@@ -717,6 +1010,147 @@ function renderCareer() {
   const club = state.clubs.find((item) => item.id === save.club_id);
   const clubName = club?.name || save.club_name || "Clube";
   const clubShort = club?.short || save.club_short || "MC";
+  const standings = state.standings;
+  const movementClass = (row) => row.movement === "PROMOTED"
+    ? "standings-promoted"
+    : row.movement === "RELEGATED"
+      ? "standings-relegated"
+      : row.movement === "PHASE_2"
+        ? "standings-phase"
+      : "";
+  const standingsRows = (standings?.table || []).map((row) => `
+    <tr class="${[
+      row.club_id === save.club_id ? "standings-user-club" : "",
+      movementClass(row),
+    ].filter(Boolean).join(" ")}">
+      <td>${escapeHTML(row.position)}</td>
+      <th scope="row">${escapeHTML(row.club_name)}</th>
+      <td>${escapeHTML(row.played)}</td>
+      <td>${escapeHTML(row.wins)}</td>
+      <td>${escapeHTML(row.draws)}</td>
+      <td>${escapeHTML(row.losses)}</td>
+      <td>${escapeHTML(row.goals_for)}</td>
+      <td>${escapeHTML(row.goals_against)}</td>
+      <td>${escapeHTML(row.goal_difference)}</td>
+      <td><strong>${escapeHTML(row.points)}</strong></td>
+      <td>${escapeHTML(formatPrizeEstimate(row.estimated_prize))}</td>
+      <td>${escapeHTML((row.qualification_projection || [])
+        .map((path) => `${path.competition} · ${path.entry_stage}`)
+        .join(" / ") || "—")}</td>
+    </tr>`).join("");
+  const qualificationPaths = (standings?.qualification_paths || []).map((path) => `
+    <li><strong>${escapeHTML(path.competition)}</strong> · ${escapeHTML(path.edition_year)} · entrada: ${escapeHTML(path.entry_stage)}</li>`).join("");
+  const competitionOutcome = standings?.competition_complete && standings.champion
+    ? `<div class="competition-outcome">
+        <strong>CAMPEÃO SIMULADO · ${escapeHTML(standings.champion.club_name)}</strong>
+        ${qualificationPaths
+          ? `<p>Vagas previstas pelo modelo:</p><ul>${qualificationPaths}</ul>`
+          : ""}
+      </div>`
+    : "";
+  const movementSummary = standings?.movement?.available
+    ? `<div class="competition-outcome">
+        ${standings.movement.phase_advance
+          ? `<p><strong>Classificados para ${escapeHTML(standings.movement.phase_advance.destination)}:</strong> ${standings.movement.phase_advance.clubs.map((item) => escapeHTML(item.club_name)).join(", ")}</p>`
+          : ""}
+        ${standings.movement.promotion
+          ? `<p><strong>Acesso para ${escapeHTML(standings.movement.promotion.destination)}:</strong> ${standings.movement.promotion.clubs.map((item) => escapeHTML(item.club_name)).join(", ")}</p>`
+          : ""}
+        ${standings.movement.quadrangular?.available
+          ? standings.movement.quadrangular.groups.map((group) => `
+            <p><strong>Quadrangular ${escapeHTML(group.group)} · ${escapeHTML(group.played_matches)} / ${escapeHTML(group.fixtures_total)} jogos:</strong>
+              ${group.table.map((row) => `${escapeHTML(row.position)}º ${escapeHTML(row.club_name)} (${escapeHTML(row.points)} pts)`).join(" · ")}
+            </p>`).join("")
+          : ""}
+        <p><strong>Rebaixamento para ${escapeHTML(standings.movement.relegation.destination)}:</strong> ${standings.movement.relegation.clubs.map((item) => escapeHTML(item.club_name)).join(", ")}</p>
+        <small>Zonas calculadas pela classificação simulada; a transição de temporada ainda não é aplicada.</small>
+        <small>${escapeHTML(standings.movement.rules_note || "")}</small>
+      </div>`
+    : "";
+  const divisionOverviewRows = (standings?.division_overview || []).map((item) => {
+    const movement = item.movement || {};
+    const zones = [];
+    if (movement.available) {
+      if (movement.phase_advance) {
+        zones.push(
+          `quadrangulares: ${movement.phase_advance.clubs.map((club) => escapeHTML(club.club_name)).join(", ")}`,
+        );
+      }
+      if (movement.promotion) {
+        zones.push(
+          `acesso: ${movement.promotion.clubs.map((club) => escapeHTML(club.club_name)).join(", ")}`,
+        );
+      }
+      if (movement.quadrangular?.available) {
+        zones.push(
+          `quadrangulares: ${escapeHTML(movement.quadrangular.played_matches)} / ${escapeHTML(movement.quadrangular.fixtures_total)} jogos`,
+        );
+      }
+      if (movement.relegation) {
+        zones.push(
+          `rebaixamento: ${movement.relegation.clubs.map((club) => escapeHTML(club.club_name)).join(", ")}`,
+        );
+      }
+    }
+    const detail = movement.available
+      ? zones.join(" · ")
+      : escapeHTML(movement.reason || "Classificação indisponível.");
+    return `<article class="division-overview-row">
+      <strong>Série ${escapeHTML(item.division)}</strong>
+      <span>${escapeHTML(item.played_matches)} / ${escapeHTML(item.fixtures_total)} jogos</span>
+      <small>${detail}${movement.rules_note
+    ? `<br>${escapeHTML(movement.rules_note)}`
+    : ""}</small>
+    </article>`;
+  }).join("");
+  const divisionOverview = divisionOverviewRows
+    ? `<section class="division-overview">
+        <div class="section-heading"><span>MOVIMENTO ENTRE DIVISÕES · SÉRIES A–C</span></div>
+        ${divisionOverviewRows}
+        <p class="standings-note">As partidas das divisões importadas no mesmo ano são simuladas no mesmo save. Acesso, rebaixamento e quadrangulares são mostrados a partir dos resultados disponíveis; a transição para a temporada seguinte ainda não é aplicada.</p>
+      </section>`
+    : "";
+  const standingsPanel = standings?.available
+    ? `<section class="standings-panel">
+        <div class="section-heading"><span>CLASSIFICAÇÃO · ${escapeHTML(standings.competition)}</span><span>${escapeHTML(standings.played_matches)} JOGOS SIMULADOS</span></div>
+        <p class="standings-note">${escapeHTML(standings.season_name)} · Tabela da carreira. Desempates provisórios por pontos, vitórias, saldo e gols; ainda não equivalem aos critérios oficiais da competição.</p>
+        <div class="standings-scroll"><table>
+          <thead><tr><th scope="col">#</th><th scope="col">CLUBE</th><th scope="col">J</th><th scope="col">V</th><th scope="col">E</th><th scope="col">D</th><th scope="col">GP</th><th scope="col">GC</th><th scope="col">SG</th><th scope="col">PTS</th><th scope="col">PRÊMIO EST.</th><th scope="col">PROJEÇÃO DE VAGA</th></tr></thead>
+          <tbody>${standingsRows}</tbody>
+        </table></div>
+        ${competitionOutcome}
+        ${movementSummary}
+        ${divisionOverview}
+        <p class="standings-note">Prêmios e vagas são estimativas de gameplay, não valores oficiais nem pagamentos confirmados. Os prêmios usam referência de 2025, ajuste anual modelado de 2,5% e moeda própria; as vagas dependem do regulamento da edição e podem mudar com títulos de copas. A posição é provisória até a temporada terminar. Resultados e tabela são simulados.</p>
+      </section>`
+    : standings
+      ? `<section class="standings-panel"><p class="calendar-empty">${escapeHTML(standings.reason || "Classificação indisponível.")}</p></section>`
+      : `<section class="standings-panel"><p class="calendar-empty">Carregando classificação…</p></section>`;
+  const awardRows = (calendar.individual_awards || []).map((award) => {
+    const stats = award.stats || {};
+    let details;
+    if (award.category === "TEAM_OF_SEASON") {
+      const players = Array.isArray(stats.players) ? stats.players : [];
+      details = `<small>${players.map((player) => (
+        `${escapeHTML(player.name)} · ${escapeHTML(player.position)} · nota ${escapeHTML(player.average_rating)}`
+      )).join(" | ")}</small>`;
+    } else if (award.category === "BEST_COACH") {
+      details = `<small>${escapeHTML(stats.wins)}V · ${escapeHTML(stats.draws)}E · ${escapeHTML(stats.losses)}D · ${escapeHTML(stats.points_per_match)} pontos/jogo</small>`;
+    } else {
+      details = `<small>${escapeHTML(stats.goals)} gols · ${escapeHTML(stats.assists)} assistências · nota média ${escapeHTML(stats.average_rating)}</small>`;
+    }
+    return `
+      <article class="award-row">
+        <strong>${escapeHTML(awardCategoryLabel(award.category))}</strong>
+        <span>${escapeHTML(award.winner_name)} · ${escapeHTML(award.competition)}</span>
+        ${details}
+      </article>`;
+  }).join("");
+  const awardsPanel = `<section class="awards-panel">
+    <div class="section-heading"><span>PRÊMIOS INDIVIDUAIS · HISTÓRICO</span><span>${(calendar.individual_awards || []).length} REGISTRADOS</span></div>
+    ${awardRows || `<p class="calendar-empty">As premiações estatísticas aparecem após o encerramento simulado de cada competição.</p>`}
+    <p class="standings-note">Vencedores calculados com gols, assistências, minutos, notas simuladas e posição importada quando disponível. Premiações não oficiais.</p>
+  </section>`;
   const upcomingEvents = calendar.upcoming_events.map((event) => `
     <article class="calendar-event">
       <time datetime="${escapeHTML(event.due_date)}">${escapeHTML(formatCareerDate(event.due_date))}</time>
@@ -725,7 +1159,7 @@ function renderCareer() {
   const recentEvents = calendar.recent_events.slice(-8).reverse().map((event) => `
     <article class="timeline-event">
       <span class="timeline-marker" aria-hidden="true"></span>
-      <div><strong>${escapeHTML(eventLabel(event))}</strong><time datetime="${escapeHTML(event.occurred_at)}">${escapeHTML(formatCareerDate(event.occurred_at.slice(0, 10)))}</time>${coachEventSummary(event) ? `<small>${escapeHTML(coachEventSummary(event))}</small>` : ""}</div>
+      <div><strong>${escapeHTML(eventLabel(event))}</strong><time datetime="${escapeHTML(event.occurred_at)}">${escapeHTML(formatCareerDate(event.occurred_at.slice(0, 10)))}</time>${coachEventSummary(event) ? `<small>${escapeHTML(coachEventSummary(event))}</small>` : ""}${renderMatchReport(event)}</div>
     </article>`).join("");
   const finance = state.finance;
   const financialMetrics = FINANCE_METRICS.map(([label, key]) => {
@@ -779,6 +1213,86 @@ function renderCareer() {
         <div class="coach-record"><span>${escapeHTML(coach.matches_managed)} partidas acompanhadas</span><span>${escapeHTML(coachRecord.wins)}V · ${escapeHTML(coachRecord.draws)}E · ${escapeHTML(coachRecord.losses)}D</span></div>
       </section>`
       : `<section class="coach-panel"><p class="calendar-empty">Carregando comissão técnica…</p></section>`;
+  const world = state.world;
+  const coachTraitLabels = {
+    youth_usage: "Utilização da base",
+    veteran_preference: "Preferência por veteranos",
+    patience: "Paciência com jogadores",
+    discipline: "Rigidez disciplinar",
+    tactical_flexibility: "Flexibilidade tática",
+    ambition: "Ambição",
+    loyalty: "Lealdade",
+    adaptability: "Adaptabilidade",
+    squad_management: "Gestão de elenco",
+    talent_development: "Desenvolvimento de talentos",
+    potential_evaluation: "Avaliação de potencial",
+    fitness_management: "Gestão física",
+    offensive_preference: "Preferência ofensiva",
+    pressure_tolerance: "Tolerância à pressão",
+    stubbornness: "Teimosia",
+  };
+  const worldNewsRows = (world?.news || []).map((item) => `
+    <article class="world-news-item">
+      <time datetime="${escapeHTML(item.occurred_at)}">${escapeHTML(formatCareerDate(item.occurred_at.slice(0, 10)))}</time>
+      <p>${escapeHTML(item.message)}</p>
+    </article>`).join("");
+  const worldPhaseLabels = {
+    CRISIS: "Crise simulada",
+    STABLE: "Estável",
+    PEAK: "Grande fase",
+  };
+  const worldPhaseRows = (world?.club_phases || []).map((club) => `
+    <article class="world-list-item">
+      <div><strong>${escapeHTML(club.club_name)}</strong><span>${escapeHTML(worldPhaseLabels[club.phase] || club.phase)} · momento ${escapeHTML(club.momentum)}/100</span></div>
+      <small>Indicador financeiro simulado: ${escapeHTML(club.financial_health)}/100</small>
+    </article>`).join("");
+  const swappedPlayerIds = new Set((world?.swaps || []).flatMap((deal) => [
+    deal.player_a_id,
+    deal.player_b_id,
+  ]));
+  const worldTransferRows = (world?.transfers || [])
+    .filter((transfer) => !swappedPlayerIds.has(transfer.player_id))
+    .map((transfer) => `
+    <article class="world-list-item">
+      <div><strong>${escapeHTML(transfer.player_name)}</strong><span>${escapeHTML(transfer.from_club_name)} → ${escapeHTML(transfer.to_club_name)}</span></div>
+      <small>${escapeHTML(formatCareerDate(transfer.transfer_date))} · estimativa R$ ${escapeHTML(formatMillions(Number(transfer.estimated_fee_millions)))} mi</small>
+    </article>`).join("");
+  const worldSwapRows = (world?.swaps || []).map((deal) => `
+    <article class="world-list-item">
+      <div><strong>${escapeHTML(deal.player_a_name)} ↔ ${escapeHTML(deal.player_b_name)}</strong><span>${escapeHTML(deal.club_a_name || deal.club_a_id)} ↔ ${escapeHTML(deal.club_b_name || deal.club_b_id)}</span></div>
+      <small>${escapeHTML(formatCareerDate(deal.completed_on))} · equilíbrio estimado R$ ${escapeHTML(formatMillions(Number(deal.balance_payment_millions)))} mi · sem lançamento no caixa.</small>
+    </article>`).join("");
+  const worldYouthRows = (world?.youth || []).map((player) => `
+    <article class="world-list-item">
+      <div><strong>${escapeHTML(player.player_name)}</strong><span>${escapeHTML(player.position)} · ${escapeHTML(player.age)} anos · ${escapeHTML(player.club_name)}</span></div>
+      <small>Jovem gerado para esta carreira · ${escapeHTML(formatCareerDate(player.discovered_on))}</small>
+    </article>`).join("");
+  const worldCoachRows = (world?.ai_coaches || []).map((coach) => `
+    <details class="world-coach-item">
+      <summary>${escapeHTML(coach.club_name)} · reputação ${escapeHTML(coach.reputation)}/100 · ${escapeHTML(coach.matches_managed)} jogos</summary>
+      <div class="world-coach-traits">${Object.entries(coachTraitLabels).map(([key, label]) => `
+        <span>${escapeHTML(label)} <strong>${escapeHTML(coach.traits[key] ?? "—")}</strong></span>`).join("")}</div>
+      <small>${escapeHTML(coach.record.wins)}V · ${escapeHTML(coach.record.draws)}E · ${escapeHTML(coach.record.losses)}D · perfil simulado, sem equivalência a treinador real</small>
+    </details>`).join("");
+  const worldPanel = world
+    ? `<section class="world-panel">
+        <div class="section-heading"><span>MUNDO VIVO</span><span>${world.available ? "SIMULAÇÃO DA CARREIRA" : "INDISPONÍVEL"}</span></div>
+        ${world.available ? `
+          <p class="market-disclaimer">${escapeHTML(world.disclaimer)} Janelas de transferências são aproximações de calendário, não regras oficiais. A IA não contrata atletas do seu clube.</p>
+          <div class="world-grid">
+            <section><h3>Notícias recentes</h3><div class="world-list">${worldNewsRows || `<p class="calendar-empty">As notícias surgirão conforme o mundo avançar.</p>`}</div></section>
+            <section><h3>Fases dos clubes</h3><div class="world-list">${worldPhaseRows || `<p class="calendar-empty">As fases aparecem após os primeiros jogos.</p>`}</div></section>
+            <section><h3>Transferências da IA</h3><div class="world-list">${worldTransferRows || `<p class="calendar-empty">Nenhuma transferência simulada nesta temporada.</p>`}</div></section>
+            <section><h3>Trocas de jogadores da IA</h3><div class="world-list">${worldSwapRows || `<p class="calendar-empty">As trocas podem ocorrer nas janelas simuladas.</p>`}</div></section>
+            <section><h3>Jovens de outros clubes</h3><div class="world-list">${worldYouthRows || `<p class="calendar-empty">Novas joias podem surgir em janeiro.</p>`}</div></section>
+          </div>
+          <details class="world-coach-list"><summary>Perfis de técnicos da IA (${worldCoachRows ? world.ai_coaches.length : 0})</summary>
+            <p class="market-result-note">Os 15 traços orientam escalações e decisões; perfis e efeitos são simulados e não representam treinadores reais.</p>
+            ${worldCoachRows || `<p class="calendar-empty">Os perfis serão criados quando o mundo avançar.</p>`}
+          </details>
+        ` : `<p class="market-disclaimer">${escapeHTML(world.reason)}</p>`}
+      </section>`
+    : `<section class="world-panel"><p class="calendar-empty">Carregando o mundo vivo…</p></section>`;
   const market = state.market;
   const academy = state.academy;
   const academyProspectRows = (academy?.prospects || []).map((prospect) => {
@@ -815,17 +1329,79 @@ function renderCareer() {
         ${academyHistoryRows ? `<details class="academy-history"><summary>Relatórios de safras anteriores</summary><div class="academy-list">${academyHistoryRows}</div></details>` : ""}
       </section>`
     : `<section class="academy-panel"><p class="calendar-empty">Carregando categoria de base…</p></section>`;
+  const retirement = state.retirement;
+  const retirementCandidates = (retirement?.candidates || []).map((player) => `
+    <article class="academy-prospect">
+      <div>
+        <strong>${escapeHTML(player.name)}</strong>
+        <span>${escapeHTML(player.age)} anos · ${escapeHTML(player.appearances)} partidas · ${escapeHTML(player.goals)} gols</span>
+        <small>${escapeHTML(player.birth_date_source)} · idade verificada</small>
+      </div>
+      <button class="button button-secondary" data-retire-player="${escapeHTML(player.player_id)}" ${state.retiringPlayerId ? "disabled" : ""}>
+        ${state.retiringPlayerId === player.player_id ? "Registrando..." : "Aposentar"}
+      </button>
+    </article>`).join("");
+  const retirementStories = (retirement?.history || []).map((legacy) => `
+    <article class="retirement-story">
+      <div class="retirement-story-heading">
+        <strong>${escapeHTML(legacy.player_name)}</strong>
+        <span>${escapeHTML(legacy.retirement_date)} · ${escapeHTML(legacy.age)} anos · torcida ${escapeHTML(legacy.fan_reaction.toLowerCase())}</span>
+      </div>
+      <p>${escapeHTML(legacy.fan_message)}</p>
+      <div class="retirement-stats">
+        <span>${escapeHTML(legacy.appearances)} partidas</span>
+        <span>${escapeHTML(legacy.goals)} gols</span>
+        <span>${escapeHTML(legacy.wins)}V · ${escapeHTML(legacy.draws)}E · ${escapeHTML(legacy.losses)}D</span>
+      </div>
+      <small>Títulos oficiais não estão disponíveis neste registro.</small>
+      ${legacy.milestones?.length ? `<ul>${legacy.milestones.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}
+      ${legacy.competitions?.length ? `<small>Competições simuladas: ${legacy.competitions.map(escapeHTML).join(", ")}</small>` : ""}
+      ${legacy.legacy_prospect ? `<div class="legacy-prospect"><strong>Legado da base · ficção</strong><span>${escapeHTML(legacy.legacy_prospect.name)} · ${escapeHTML(legacy.legacy_prospect.age)} anos · ${escapeHTML(legacy.legacy_prospect.position)}</span><small>${escapeHTML(legacy.legacy_prospect.disclaimer)}</small></div>` : ""}
+      <small>${escapeHTML(legacy.disclaimer)}</small>
+    </article>`).join("");
+  const retirementPanel = retirement
+    ? `<section class="retirement-panel">
+        <div class="section-heading"><span>APOSENTADORIA · LEGADO</span><span>IDADE MÍNIMA ${escapeHTML(retirement.retirement_age_threshold)}</span></div>
+        <p class="market-disclaimer">${escapeHTML(retirement.disclaimer)}</p>
+        <h3>Elegíveis para aposentadoria voluntária</h3>
+        <div class="academy-list">${retirementCandidates || `<p class="calendar-empty">${retirement.available ? `Nenhum jogador com ${retirement.retirement_age_threshold} anos ou mais e idade verificável está elegível neste elenco.` : "Aposentadorias exigem uma temporada importada."}</p>`}</div>
+        <h3>Despedidas registradas</h3>
+        <div class="retirement-stories">${retirementStories || `<p class="calendar-empty">Nenhum atleta se aposentou nesta carreira.</p>`}</div>
+      </section>`
+    : `<section class="retirement-panel"><p class="calendar-empty">Carregando histórico de aposentadorias…</p></section>`;
   const bTeam = state.bTeam;
   const bTeamSelected = new Set(
     (bTeam?.player_ids || []).filter(
-      (playerId) => (bTeam?.squad || []).some((player) => player.id === playerId),
+      (playerId) => (bTeam?.squad || []).some(
+        (player) => player.id === playerId
+          && !player.injury?.retired
+          && !player.injury?.loaned
+          && !(player.injury?.injury_type && player.injury.return_date > state.calendar?.current_date),
+      ),
     ),
   );
-  const bTeamRows = (bTeam?.squad || []).map((player) => `
-    <label class="b-team-player">
-      <input type="checkbox" name="b_team_player_ids" value="${escapeHTML(player.id)}" ${bTeamSelected.has(player.id) ? "checked" : ""}>
-      <span><strong>${escapeHTML(player.name)}</strong><small>${escapeHTML(player.position || "Posição não informada")} · reserva do elenco principal</small></span>
-    </label>`).join("");
+  const bTeamRows = (bTeam?.squad || []).map((player) => {
+    const retired = Boolean(player.injury?.retired);
+    const injured = Boolean(
+      player.injury?.injury_type
+      && player.injury.return_date > state.calendar?.current_date,
+    );
+    const loaned = Boolean(player.injury?.loaned);
+    const unavailable = injured || retired || loaned;
+    const injuryLabel = retired
+      ? `Aposentado em ${formatCareerDate(player.injury.retired_at)}`
+      : injured
+      ? `${player.injury.injury_type === "LCA" ? "LCA" : "Lesão muscular"} · retorno ${formatCareerDate(player.injury.return_date)}`
+      : loaned
+        ? `Emprestado até ${formatCareerDate(player.injury.loaned_until)}`
+      : Number(player.injury?.long_term_rating_penalty) > 0
+        ? `Sequela técnica: −${Math.round(player.injury.long_term_rating_penalty * 100)}%`
+        : "reserva do elenco principal";
+    return `<label class="b-team-player">
+      <input type="checkbox" name="b_team_player_ids" value="${escapeHTML(player.id)}" ${bTeamSelected.has(player.id) ? "checked" : ""} ${unavailable ? "disabled" : ""}>
+      <span><strong>${escapeHTML(player.name)}</strong><small>${escapeHTML(player.position || "Posição não informada")} · ${escapeHTML(injuryLabel)}</small></span>
+    </label>`;
+  }).join("");
   const bTeamPanel = bTeam?.available
     ? `<section class="b-team-panel">
         <div class="section-heading"><span>TIME B · ESCALAÇÃO INDEPENDENTE</span><span>${bTeamSelected.size}/11 TITULARES</span></div>
@@ -882,6 +1458,26 @@ function renderCareer() {
     const factors = (interest.factors || [])
       .map((factor) => `<li>${escapeHTML(factor)}</li>`)
       .join("");
+    const factorOriginLabels = {
+      SIMULATED: "Simulado",
+      ESTIMATED: "Estimado",
+      UNAVAILABLE: "Sem dados",
+    };
+    const factorDetails = (interest.factor_details || [])
+      .map((factor) => `<article class="market-factor">
+        <span>${escapeHTML(factor.label)}</span>
+        <strong>${escapeHTML(factor.assessment)}</strong>
+        <small>${escapeHTML(factorOriginLabels[factor.origin] || "Sem dados")}</small>
+      </article>`)
+      .join("");
+    const factorNotes = (interest.factor_details || [])
+      .map((factor) => {
+        const note = interest.factor_notes?.[factor.key];
+        return note
+          ? `<li><strong>${escapeHTML(factor.label)}:</strong> ${escapeHTML(note)}</li>`
+          : "";
+      })
+      .join("");
     const limitations = (interest.limitations || [])
       .map((limitation) => `<li>${escapeHTML(limitation)}</li>`)
       .join("");
@@ -897,15 +1493,46 @@ function renderCareer() {
     return `<div class="market-interest">
       <strong>${escapeHTML(interest.status)} · CONFIANÇA ${escapeHTML(interest.confidence)}</strong>
       <small>${escapeHTML(basisText)}</small>
-      <ul>${factors}</ul>
+      <div class="market-factor-grid">${factorDetails}</div>
+      ${factors ? `<details><summary>Como os fatores afetaram a avaliação</summary><ul>${factors}</ul></details>` : ""}
       ${careerSignalPanel}
-      <details><summary>Limites da avaliação</summary><ul>${limitations}</ul></details>
+      <details><summary>Como interpretar os fatores e limites</summary><ul>${factorNotes}${limitations}</ul></details>
     </div>`;
   };
   const marketInterestButton = (playerId) => `
     <button class="button button-secondary" data-market-interest="${escapeHTML(playerId)}" ${state.marketEvaluatingPlayerId === playerId ? "disabled" : ""}>
       ${state.marketEvaluatingPlayerId === playerId ? "Avaliando..." : "Avaliar interesse"}
     </button>`;
+  const availableOfferPlayers = (state.lineup?.squad || []).filter((player) => (
+    !player.injury?.injury_type
+    && !player.injury?.retired
+    && !player.injury?.loaned
+  ));
+  const marketOfferForm = (player) => {
+    const result = state.marketOfferResults[player.player_id];
+    const proposalFactors = (result?.player_interest?.factor_details || [])
+      .map((factor) => `<li><strong>${escapeHTML(factor.label)}:</strong> ${escapeHTML(factor.assessment)} · ${escapeHTML(factor.origin === "UNAVAILABLE" ? "sem dados" : factor.origin === "ESTIMATED" ? "estimado" : "simulado")}</li>`)
+      .join("");
+    return `<details class="market-offer">
+      <summary>Propor contratação</summary>
+      <form data-market-offer="${escapeHTML(player.player_id)}">
+        <label>Atleta incluído (opcional)
+          <select name="offered_player_id">
+            <option value="">Sem jogador</option>
+            ${availableOfferPlayers.map((ownPlayer) => `
+              <option value="${escapeHTML(ownPlayer.id)}">${escapeHTML(ownPlayer.name)} · ${escapeHTML(ownPlayer.position || "posição não informada")}</option>`).join("")}
+          </select>
+        </label>
+        <label>Parcela estimada em dinheiro (R$ mi)
+          <input name="cash_offer_millions" type="number" min="0" max="500" step="0.1" value="0">
+        </label>
+        <button class="button button-secondary" type="submit" ${state.marketOfferSavingPlayerId ? "disabled" : ""}>
+          ${state.marketOfferSavingPlayerId === player.player_id ? "Enviando..." : "Enviar proposta"}
+        </button>
+      </form>
+      ${result ? `<div class="market-result-note"><p><strong>${result.status === "ACCEPTED" ? "Aceita" : result.status === "PLAYER_DECLINED" ? "Recusada pelo atleta" : "Recusada pelo clube"}:</strong> ${escapeHTML(result.description)}${result.player_interest ? `<br>Interesse estimado: ${escapeHTML(result.player_interest.status)} · confiança ${escapeHTML(result.player_interest.confidence)}.` : ""}<br>${escapeHTML(result.disclaimer)}</p>${proposalFactors ? `<details><summary>Fatores considerados</summary><ul>${proposalFactors}</ul></details>` : ""}</div>` : ""}
+    </details>`;
+  };
   const marketRows = (market?.players || []).map((player) => {
       const shortlisted = shortlistIds.has(player.player_id);
       return `<article class="market-player">
@@ -914,6 +1541,7 @@ function renderCareer() {
           <span>${escapeHTML(player.position || "Posição não informada")} · ${escapeHTML(player.club_name)}</span>
           <small>${escapeHTML(formatMarketContract(player))}</small>
           <small>${escapeHTML(player.source)} · ${escapeHTML(player.source_date)} · ${escapeHTML(player.license)}</small>
+          <small>${escapeHTML(formatSimulatedMarketValue(player.simulated_market_value))}</small>
           ${marketInterestPanel(player.player_id)}
         </div>
         <div class="market-player-actions">
@@ -921,6 +1549,7 @@ function renderCareer() {
           <button class="button button-secondary" data-shortlist-player="${escapeHTML(player.player_id)}" ${state.marketSavingPlayerId === player.player_id ? "disabled" : ""}>
             ${state.marketSavingPlayerId === player.player_id ? "Salvando..." : shortlisted ? "Remover alvo" : "Observar"}
           </button>
+          ${marketOfferForm(player)}
         </div>
       </article>`;
   }).join("");
@@ -931,6 +1560,7 @@ function renderCareer() {
           <span>Último elenco observado: ${escapeHTML(player.club_name)}</span>
           <small>${escapeHTML(formatMarketContract(player))}</small>
           <small>${escapeHTML(player.source)} · ${escapeHTML(player.source_date)} · ${escapeHTML(player.license)}</small>
+          <small>${escapeHTML(formatSimulatedMarketValue(player.simulated_market_value))}</small>
           ${marketInterestPanel(player.player_id)}
         </div>
         <div class="market-player-actions">
@@ -944,7 +1574,7 @@ function renderCareer() {
       ? `<section class="market-panel">
           <div class="section-heading"><span>MERCADO · OBSERVAÇÃO</span><span>${market.available ? `${shortlistIds.size} ALVOS SALVOS` : "ELENCOS INDISPONÍVEIS"}</span></div>
           ${market.available ? `
-            <p class="market-disclaimer">Jogadores de outros elencos ativos na temporada. Estar listado não significa estar à venda. A avaliação é uma estimativa preliminar de interesse, com traços simulados e confiança baixa; não envia propostas nem altera elencos ou finanças.</p>
+            <p class="market-disclaimer">Jogadores de outros elencos ativos na temporada. Valores em R$ milhões são estimativas simuladas; estar listado não significa estar à venda. Propostas consideram valores estimados e necessidade posicional, mas não confirmam salários ou interesse real. A parcela em dinheiro não é debitada: o save não possui orçamento transferível confiável.</p>
             <div class="market-shortlist">
               <h3>Alvos observados</h3>
               ${shortlistRows || `<p class="calendar-empty">Nenhum alvo salvo nesta carreira.</p>`}
@@ -961,23 +1591,50 @@ function renderCareer() {
       : `<section class="market-panel"><p class="calendar-empty">Carregando mercado…</p></section>`;
   const playerConditions = (calendar.player_conditions || []).map((player) => {
     const fitness = Math.round(Math.max(0, Math.min(100, Number(player.fitness) || 0)));
-    const condition = fitness <= 45 ? "Cansado" : fitness <= 70 ? "Em recuperação" : "Disponível";
+    const rhythm = Math.round(Math.max(65, Math.min(100, Number(player.competitive_rhythm) || 100)));
+    const retired = player.retired_at && player.retired_at <= calendar.current_date;
+    const injured = player.injury_type && player.injury_return_date > calendar.current_date;
+    const returning = player.rehab_until_date && player.rehab_until_date > calendar.current_date
+      && player.injury_return_date <= calendar.current_date;
+    const condition = retired
+      ? "Aposentado"
+      : injured
+      ? "Lesionado"
+      : fitness <= 45 ? "Cansado" : fitness <= 70 ? "Em recuperação" : "Disponível";
     const origin = player.rating_origin === "REAL"
       ? "Resistência verificada"
       : player.rating_origin === "ESTIMATED"
         ? "Resistência estimada"
         : "Resistência simulada";
+    const injury = retired
+      ? `Aposentado em ${formatCareerDate(player.retired_at)}`
+      : injured
+      ? `${player.injury_type === "LCA" ? "LCA" : "Lesão muscular"} · retorno previsto ${formatCareerDate(player.injury_return_date)}`
+      : Number(player.long_term_rating_penalty) > 0
+        ? `Sequela técnica modelada: −${Math.round(player.long_term_rating_penalty * 100)}%`
+        : "";
     return `<article class="fitness-player">
       <div class="fitness-player-heading"><strong>${escapeHTML(player.name)}</strong><span>${condition}</span></div>
       <div class="fitness-meter" role="meter" aria-label="Condição física de ${escapeHTML(player.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${fitness}">
         <span style="width:${fitness}%"></span>
       </div>
       <div class="fitness-player-meta"><span>${fitness}% de condição</span><span>${origin}</span></div>
+      <div class="fitness-player-meta"><span>Ritmo competitivo</span><strong>${rhythm}%</strong></div>
+      ${injury ? `<div class="fitness-injury-note">${escapeHTML(injury)}</div>` : ""}
+      ${returning ? `<div class="fitness-injury-note">Retorno gradual pós-lesão · liberação completa em ${escapeHTML(formatCareerDate(player.rehab_until_date))}</div>` : ""}
     </article>`;
   }).join("");
   const lineup = state.lineup || { available: false, squad: [], player_ids: [] };
   const squad = lineup.squad || [];
-  const availableLineupIds = new Set(squad.map((player) => player.id));
+  const isInjured = (player) => Boolean(
+    player.injury?.injury_type && player.injury.return_date > calendar.current_date,
+  );
+  const isRetired = (player) => Boolean(player.injury?.retired);
+  const isLoaned = (player) => Boolean(player.injury?.loaned);
+  const isUnavailable = (player) => isInjured(player) || isRetired(player) || isLoaned(player);
+  const availableLineupIds = new Set(
+    squad.filter((player) => !isUnavailable(player)).map((player) => player.id),
+  );
   const selectedLineup = new Set(
     (lineup.player_ids || []).filter((playerId) => availableLineupIds.has(playerId)),
   );
@@ -986,6 +1643,19 @@ function renderCareer() {
   const lineupPlayers = squad.map((player) => {
     const role = roles[player.id] || player.tactical_profile?.role || "balanced";
     const profile = player.tactical_profile || {};
+    const retired = isRetired(player);
+    const injured = isInjured(player);
+    const loaned = isLoaned(player);
+    const unavailable = retired || injured || loaned;
+    const injuryLabel = retired
+      ? `Aposentado em ${formatCareerDate(player.injury.retired_at)}`
+      : injured
+      ? `${player.injury.injury_type === "LCA" ? "LCA" : "Lesão muscular"} · retorno ${formatCareerDate(player.injury.return_date)}`
+      : loaned
+        ? `Emprestado ao ${player.injury.loaned_to_club_name} até ${formatCareerDate(player.injury.loaned_until)}`
+      : Number(player.injury?.long_term_rating_penalty) > 0
+        ? `Sequela técnica: −${Math.round(player.injury.long_term_rating_penalty * 100)}%`
+        : "";
     const basis = profile.rating_basis === "VERIFIED"
       ? "verificado"
       : profile.rating_basis === "MIXED"
@@ -993,12 +1663,12 @@ function renderCareer() {
         : "simulado";
     return `<div class="lineup-player-row">
       <label class="lineup-player">
-        <input type="checkbox" name="player_ids" value="${escapeHTML(player.id)}" ${selectedLineup.has(player.id) ? "checked" : ""}>
+        <input type="checkbox" name="player_ids" value="${escapeHTML(player.id)}" ${selectedLineup.has(player.id) ? "checked" : ""} ${unavailable ? "disabled" : ""}>
         <span class="lineup-shirt">${escapeHTML(player.shirt_number ?? "—")}</span>
-        <span class="lineup-player-info"><strong>${escapeHTML(player.name)}</strong><small>${escapeHTML(player.position || "Posição não informada")}</small></span>
+        <span class="lineup-player-info"><strong>${escapeHTML(player.name)}</strong><small>${escapeHTML(player.position || "Posição não informada")}${injuryLabel ? ` · ${escapeHTML(injuryLabel)}` : ""}</small></span>
       </label>
       <div class="player-role-control">
-        <select data-player-role="${escapeHTML(player.id)}" aria-label="Função de ${escapeHTML(player.name)}">
+        <select data-player-role="${escapeHTML(player.id)}" aria-label="Função de ${escapeHTML(player.name)}" ${unavailable ? "disabled" : ""}>
           ${Object.entries(ROLE_LABELS).map(([value, label]) => `
             <option value="${value}" ${role === value ? "selected" : ""}>${label}</option>`).join("")}
         </select>
@@ -1007,17 +1677,33 @@ function renderCareer() {
     </div>`;
   }).join("");
   const tactics = state.tactics || { formation: "4-4-2", style: "balanced" };
-  const formations = ["4-4-2", "4-3-3", "4-2-3-1"];
+  const formations = [
+    "4-4-2", "4-3-3", "4-2-3-1", "4-1-4-1", "4-4-1-1", "4-5-1",
+    "4-1-2-1-2", "4-2-2-2", "4-3-1-2", "4-3-2-1", "4-2-4",
+    "3-5-2", "3-4-3", "3-4-2-1", "3-4-1-2", "3-3-1-3",
+    "3-6-1", "5-3-2", "5-4-1", "5-2-3",
+  ];
   const styles = [
     ["balanced", "Equilibrado"],
     ["possession", "Posse de bola"],
-    ["pressing", "Pressão alta"],
+    ["tiki_taka", "Tiki-taka"],
+    ["gegenpressing", "Gegenpressing"],
+    ["high_press", "Pressão alta"],
+    ["pressing", "Pressão alta (clássico)"],
     ["counter", "Contra-ataque"],
     ["direct", "Jogo direto"],
+    ["defensive_block", "Retranca defensiva"],
+    ["attacking", "Futebol ofensivo"],
+    ["wing_play", "Jogo pelas laterais"],
+    ["central_play", "Jogo pelo centro"],
+    ["rapid_transitions", "Transições rápidas"],
+    ["reactive", "Futebol reativo"],
+    ["physical", "Jogo físico"],
+    ["positional", "Jogo de posição"],
   ];
   const tacticsPanel = `<section class="tactics-panel">
     <div class="section-heading"><span>PLANO TÁTICO</span><span>EFEITOS SIMULADOS</span></div>
-    <p class="lineup-intro">A formação ajusta levemente o controle e a criação; o estilo também altera o esforço e o desgaste.</p>
+    <p class="lineup-intro">Escolha entre 20 formações e 15 estilos. Os efeitos simulados mudam controle, criação, proteção defensiva e desgaste; nenhum plano garante resultado.</p>
     <form id="tactics-form">
       <label class="tactic-field">FORMAÇÃO
         <select name="formation">${formations.map((formation) => `
@@ -1033,7 +1719,8 @@ function renderCareer() {
   const lineupPanel = lineup.available && squad.length >= 11
     ? `<section class="lineup-panel">
         <div class="section-heading"><span>ESCALAÇÃO TITULAR</span><span id="lineup-count">${lineupCount}/11 SELECIONADOS</span></div>
-        <p class="lineup-intro">Escolha 11 titulares e defina funções individuais. A adequação usa ratings verificados quando disponíveis; sem fonte licenciada, o perfil é simulado e identificado.</p>
+        <p class="lineup-intro">Escolha 11 titulares ativos e defina funções individuais. Jogadores lesionados ficam indisponíveis até o retorno; sequelas são identificadas no perfil.</p>
+        ${availableLineupIds.size < 11 ? `<p class="friendly-b-note">Há apenas ${availableLineupIds.size} jogadores disponíveis; não é possível salvar 11 titulares no momento.</p>` : ""}
         ${lineupPlayers
           ? `<form id="lineup-form"><div class="lineup-grid">${lineupPlayers}</div>
             <div class="lineup-actions"><span class="lineup-hint">O motor simula substituições automaticamente.</span>
@@ -1050,6 +1737,50 @@ function renderCareer() {
         <div class="section-heading"><span>ESCALAÇÃO TITULAR</span><span>INDISPONÍVEL</span></div>
         <p class="calendar-empty">A escalação manual precisa de uma temporada importada com elenco disponível.</p>
       </section>`;
+  const availableLoanPlayers = squad.filter((player) =>
+    !isUnavailable(player),
+  );
+  const loanDestinations = state.loans?.opponents || [];
+  const loanRecords = state.loans?.records || [];
+  const loanRows = loanRecords.map((loan) => {
+    const performance = loan.performance || {};
+    const recommendation = ({
+      FEW_OPPORTUNITIES: "Poucas oportunidades",
+      OUTSTANDING: "Ótimo desempenho",
+      ON_TRACK: "Dentro do esperado",
+    })[performance.recommendation] || "Acompanhamento";
+    const actions = loan.status === "ACTIVE"
+      ? `<div class="loan-actions">
+          <button class="button button-secondary" data-loan-decision="KEEP" data-loan-player="${escapeHTML(loan.player_id)}">Manter</button>
+          <button class="button button-secondary" data-loan-decision="RETURN" data-loan-player="${escapeHTML(loan.player_id)}">Retorno antecipado</button>
+          <button class="button button-secondary" data-loan-decision="SELL" data-loan-player="${escapeHTML(loan.player_id)}">Venda definitiva</button>
+          <button class="button button-secondary" data-loan-decision="INTEGRATE_NEXT_SEASON" data-loan-player="${escapeHTML(loan.player_id)}">Integrar na próxima temporada</button>
+        </div>`
+      : `<small>Empréstimo ${loan.status === "SOLD" ? "encerrado em venda" : "encerrado"}.</small>`;
+    const reportHistory = (loan.reports || []).slice(-3).map((report) =>
+      `<small>${escapeHTML(report.month)} · ${escapeHTML(report.matches)} jogos · ${escapeHTML(report.minutes)} min · nota ${escapeHTML(report.average_rating ?? "—")}</small>`
+    ).join("");
+    return `<article class="loan-row">
+      <div class="loan-row-heading"><strong>${escapeHTML(loan.player_name)}</strong><span>${escapeHTML(loan.to_club_name)} · até ${escapeHTML(formatCareerDate(loan.end_date))}</span></div>
+      <p>${escapeHTML(performance.matches)} jogos · ${escapeHTML(performance.minutes)} min · ${escapeHTML(performance.goals)} gols · ${escapeHTML(performance.assists)} assistências · nota média ${escapeHTML(performance.average_rating ?? "—")} · físico ${escapeHTML(performance.fitness ?? "—")}% · evolução estimada +${escapeHTML(performance.overall_evolution ?? 0)}</p>
+      <strong class="loan-recommendation">${recommendation}</strong>
+      ${loan.next_season_plan ? `<small>Plano salvo: integração na próxima temporada.</small>` : ""}
+      ${reportHistory}
+      ${actions}
+    </article>`;
+  }).join("");
+  const loanPanel = `<section class="loan-panel">
+    <div class="section-heading"><span>EMPRÉSTIMOS · ACOMPANHAMENTO</span><span>${loanRecords.filter((loan) => loan.status === "ACTIVE").length} ATIVOS</span></div>
+    <p class="market-disclaimer">Relatórios automáticos mensais usam minutos e eventos realmente gerados nas partidas simuladas. Empréstimos não geram taxa, divisão salarial ou efeito no caixa; retorno, venda e plano de integração são decisões do save.</p>
+    ${lineup.available && loanDestinations.length && availableLoanPlayers.length ? `
+      <form id="loan-form" class="loan-form">
+        <label>Jogador<select name="player_id" required>${availableLoanPlayers.map((player) => `<option value="${escapeHTML(player.id)}">${escapeHTML(player.name)} · ${escapeHTML(player.position || "posição não informada")}</option>`).join("")}</select></label>
+        <label>Clube de destino<select name="destination_club_id" required>${loanDestinations.map((club) => `<option value="${escapeHTML(club.id)}">${escapeHTML(club.name)}</option>`).join("")}</select></label>
+        <label>Retorno previsto<input name="end_date" type="date" min="${escapeHTML(addCareerDays(calendar.current_date, 1))}" max="${escapeHTML(addCareerDays(calendar.current_date, 365))}" value="${escapeHTML(addCareerDays(calendar.current_date, 180))}" required></label>
+        <button class="button button-primary" type="submit" ${state.loanSaving ? "disabled" : ""}>${state.loanSaving ? "Registrando..." : "Emprestar jogador"} ↗</button>
+      </form>` : `<p class="calendar-empty">${lineup.available ? "Não há atletas elegíveis ou destinos para emprestar nesta temporada." : "Empréstimos exigem elencos importados."}</p>`}
+    <div class="loan-list">${loanRows || `<p class="calendar-empty">Nenhum empréstimo registrado nesta carreira.</p>`}</div>
+  </section>`;
   app.innerHTML = `
     <div class="app-shell">
       <header class="topbar">
@@ -1071,11 +1802,16 @@ function renderCareer() {
           </div>
         </section>
         ${financePanel}
+        ${standingsPanel}
+        ${awardsPanel}
         ${coachPanel}
+        ${worldPanel}
         ${academyPanel}
+        ${retirementPanel}
         ${bTeamPanel}
         ${friendlyPanel}
         ${marketPanel}
+        ${loanPanel}
         <section class="career-calendar">
           <div class="calendar-panel">
             <div class="section-heading"><span>PRÓXIMOS EVENTOS</span><span>${calendar.upcoming_events.length} AGENDADOS</span></div>
@@ -1093,7 +1829,7 @@ function renderCareer() {
           ${playerConditions
             ? `<div class="fitness-grid">${playerConditions}</div>`
             : `<p class="calendar-empty">A condição individual aparece após uma partida com elencos importados completos.</p>`}
-          <p class="fitness-note">A fadiga varia por jogador e reduz o rendimento; descanso recupera a condição. Ratings simulados não são dados reais.</p>
+          <p class="fitness-note">A fadiga e o ritmo competitivo variam por jogador; minutos em campo recuperam ritmo gradualmente. Após lesões, o atleta volta com limite progressivo de minutos. Ratings simulados não são dados reais.</p>
         </section>
         <p class="calendar-disclaimer">${calendar.has_fixture_events
           ? "Resultados simulados sem ratings técnicos confiáveis. Físico individual só entra no cálculo quando há elencos completos; origem de cada rating é indicada."
@@ -1113,14 +1849,31 @@ function renderCareer() {
   if (marketSearch) marketSearch.addEventListener("submit", searchMarket);
   const friendlyForm = document.querySelector("#friendly-form");
   if (friendlyForm) friendlyForm.addEventListener("submit", scheduleFriendly);
+  const loanForm = document.querySelector("#loan-form");
+  if (loanForm) loanForm.addEventListener("submit", schedulePlayerLoan);
+  document.querySelectorAll("[data-loan-decision]").forEach((button) => {
+    button.addEventListener("click", () => decidePlayerLoan(
+      button.dataset.loanPlayer,
+      button.dataset.loanDecision,
+    ));
+  });
   document.querySelectorAll("[data-shortlist-player]").forEach((button) => {
     button.addEventListener("click", () => toggleMarketTarget(button.dataset.shortlistPlayer));
   });
   document.querySelectorAll("[data-market-interest]").forEach((button) => {
     button.addEventListener("click", () => evaluateMarketInterest(button.dataset.marketInterest));
   });
+  document.querySelectorAll("[data-market-offer]").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitMarketOffer(form.dataset.marketOffer, form);
+    });
+  });
   document.querySelectorAll("[data-scout-prospect]").forEach((button) => {
     button.addEventListener("click", () => scoutYouthProspect(button.dataset.scoutProspect));
+  });
+  document.querySelectorAll("[data-retire-player]").forEach((button) => {
+    button.addEventListener("click", () => retirePlayer(button.dataset.retirePlayer));
   });
   const lineupForm = document.querySelector("#lineup-form");
   if (lineupForm) {
@@ -1192,11 +1945,19 @@ async function saveLineup(event) {
   const playerIds = [...event.currentTarget.querySelectorAll(
     'input[name="player_ids"]:checked',
   )].map((input) => input.value);
+  const availableIds = new Set(
+    (state.lineup?.squad || [])
+      .filter((player) => !player.injury?.retired)
+      .filter((player) => !player.injury?.injury_type || player.injury.return_date <= state.calendar?.current_date)
+      .map((player) => player.id),
+  );
   const roles = Object.fromEntries(
-    [...event.currentTarget.querySelectorAll("[data-player-role]")].map((select) => [
+    [...event.currentTarget.querySelectorAll("[data-player-role]")]
+      .filter((select) => availableIds.has(select.dataset.playerRole))
+      .map((select) => [
       select.dataset.playerRole,
       select.value,
-    ]),
+      ]),
   );
   if (playerIds.length !== 11) return;
   state.lineupSaving = true;
@@ -1297,18 +2058,24 @@ async function advanceCareer(days) {
     });
     state.calendar = data.calendar;
     const marketQuery = encodeURIComponent(state.marketQuery);
-    const [financeData, coachData, marketData, academyData, friendlyData, bTeamData] = await Promise.all([
+    const [standingsData, financeData, coachData, worldData, marketData, academyData, retirementData, friendlyData, bTeamData] = await Promise.all([
+      request(`/api/saves/${slot}/standings`),
       request(`/api/saves/${slot}/finance`),
       request(`/api/saves/${slot}/coach`),
+      request(`/api/saves/${slot}/world`),
       request(`/api/saves/${slot}/market?q=${marketQuery}`),
       request(`/api/saves/${slot}/academy`),
+      request(`/api/saves/${slot}/retirement`),
       request(`/api/saves/${slot}/friendlies`),
       request(`/api/saves/${slot}/b-team`),
     ]);
     state.finance = financeData.finance;
+    state.standings = standingsData.standings;
     state.coach = coachData.coach;
+    state.world = worldData.world;
     state.market = marketData.market;
     state.academy = academyData.academy;
+    state.retirement = retirementData.retirement;
     state.friendlySetup = friendlyData.friendlies;
     state.bTeam = bTeamData.b_team;
     state.marketInterest = {};

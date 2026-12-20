@@ -59,7 +59,6 @@ class MatchEngineTests(unittest.TestCase):
                 "origin": "SIMULATED",
             },
         )
-
         self.assertEqual(first, replayed)
         self.assertEqual(first["conditions"]["origin"], "SIMULATED")
         self.assertNotEqual(first["conditions"], heavy["conditions"])
@@ -79,6 +78,128 @@ class MatchEngineTests(unittest.TestCase):
                     "origin": "SIMULATED",
                 },
             )
+
+    def test_environment_favors_physical_or_fast_players_for_the_conditions(self) -> None:
+        physical = [
+            {
+                "player_id": f"physical-{index}",
+                "fitness": 100,
+                "stamina_rating": 85,
+                "rating_origin": "SIMULATED",
+                "technical_ratings": {
+                    "strength": 90,
+                    "balance": 85,
+                    "pace": 45,
+                    "dribbling": 45,
+                },
+            }
+            for index in range(11)
+        ]
+        fast = [
+            {
+                "player_id": f"fast-{index}",
+                "fitness": 100,
+                "stamina_rating": 70,
+                "rating_origin": "SIMULATED",
+                "technical_ratings": {
+                    "strength": 45,
+                    "balance": 45,
+                    "pace": 90,
+                    "dribbling": 85,
+                },
+            }
+            for index in range(11)
+        ]
+        opponent = [
+            {
+                "player_id": f"opponent-{index}",
+                "fitness": 100,
+                "stamina_rating": 70,
+                "rating_origin": "SIMULATED",
+            }
+            for index in range(11)
+        ]
+        poor_pitch = {
+            "weather": "RAIN",
+            "pitch": "HEAVY",
+            "origin": "SIMULATED",
+        }
+        good_pitch = {
+            "weather": "CLEAR",
+            "pitch": "GOOD",
+            "origin": "SIMULATED",
+        }
+
+        physical_match = MatchEngine.simulate(
+            "santos", "palmeiras", "career-seed", "physical-weather",
+            physical, opponent, conditions=poor_pitch,
+        )
+        fast_match = MatchEngine.simulate(
+            "santos", "palmeiras", "career-seed", "physical-weather",
+            fast, opponent, conditions=poor_pitch,
+        )
+        fast_match_good_pitch = MatchEngine.simulate(
+            "santos", "palmeiras", "career-seed", "fast-good-pitch",
+            fast, opponent, conditions=good_pitch,
+        )
+        physical_match_good_pitch = MatchEngine.simulate(
+            "santos", "palmeiras", "career-seed", "fast-good-pitch",
+            physical, opponent, conditions=good_pitch,
+        )
+
+        self.assertGreater(
+            physical_match["environment_effects"]["home"]["shots"],
+            fast_match["environment_effects"]["home"]["shots"],
+        )
+        self.assertGreater(
+            fast_match_good_pitch["environment_effects"]["home"]["shots"],
+            physical_match_good_pitch["environment_effects"]["home"]["shots"],
+        )
+        self.assertFalse(physical_match["environment_effects_calibrated"])
+
+    def test_penalty_events_are_reported_and_reproducible(self) -> None:
+        players = [
+            {
+                "player_id": f"home-{index}",
+                "fitness": 100,
+                "stamina_rating": 70,
+                "rating_origin": "SIMULATED",
+                "technical_ratings": {
+                    "penalties": 100 if index == 0 else 50
+                },
+            }
+            for index in range(11)
+        ]
+        opponent = [
+            {
+                "player_id": f"away-{index}",
+                "fitness": 100,
+                "stamina_rating": 70,
+                "rating_origin": "SIMULATED",
+                "technical_ratings": {"penalties": 100},
+            }
+            for index in range(11)
+        ]
+        result = None
+        fixture_id = ""
+        for index in range(50):
+            fixture_id = f"penalty-events-{index}"
+            result = MatchEngine.simulate(
+                "santos", "palmeiras", "career-seed", fixture_id,
+                players, opponent,
+            )
+            if result["penalty_events"]:
+                break
+        self.assertIsNotNone(result)
+        self.assertTrue(result["penalty_events"])
+        replayed = MatchEngine.simulate(
+            "santos", "palmeiras", "career-seed", fixture_id,
+            players, opponent,
+        )
+
+        self.assertEqual(result["penalty_events"], replayed["penalty_events"])
+        penalty = result["penalty_events"][0]
+        self.assertTrue(penalty["converted"])
 
     def test_player_stamina_changes_match_fatigue_and_is_reproducible(self) -> None:
         home_players = [
@@ -199,6 +320,48 @@ class MatchEngineTests(unittest.TestCase):
             substituted_player["fitness_after"],
         )
 
+    def test_match_injuries_are_reported_deterministically(self) -> None:
+        home_players = [
+            {
+                "player_id": f"home-{index}",
+                "fitness": 100,
+                "stamina_rating": 70,
+                "rating_origin": "SIMULATED",
+            }
+            for index in range(11)
+        ]
+        away_players = [
+            {
+                "player_id": f"away-{index}",
+                "fitness": 100,
+                "stamina_rating": 70,
+                "rating_origin": "SIMULATED",
+            }
+            for index in range(11)
+        ]
+
+        result = MatchEngine.simulate(
+            "santos",
+            "palmeiras",
+            "seed",
+            "injury-24",
+            home_players,
+            away_players,
+        )
+        replayed = MatchEngine.simulate(
+            "santos",
+            "palmeiras",
+            "seed",
+            "injury-24",
+            home_players,
+            away_players,
+        )
+
+        self.assertEqual(result["injury_events"], replayed["injury_events"])
+        self.assertEqual(len(result["injury_events"]), 1)
+        self.assertEqual(result["injury_events"][0]["player_id"], "home-9")
+        self.assertEqual(result["injury_events"][0]["injury_type"], "MUSCLE")
+
     def test_user_lineup_is_used_and_missing_players_are_replaced(self) -> None:
         home_players = [
             {
@@ -270,6 +433,19 @@ class MatchEngineTests(unittest.TestCase):
         self.assertGreater(pressing_fatigue, balanced_fatigue)
         self.assertEqual(pressing["tactics_used"]["home"]["style"], "pressing")
         self.assertFalse(pressing["tactical_effects_calibrated"])
+
+    def test_expanded_formations_and_play_styles_are_supported(self) -> None:
+        for formation in MatchEngine.FORMATION_EFFECTS:
+            tactics = MatchEngine._validate_tactics(
+                {"formation": formation, "style": "balanced"}
+            )
+            self.assertEqual(tactics["formation"], formation)
+            self.assertIn("defense", MatchEngine._tactical_effects(tactics))
+        for style in MatchEngine.STYLE_EFFECTS:
+            tactics = MatchEngine._validate_tactics(
+                {"formation": "4-4-2", "style": style}
+            )
+            self.assertEqual(tactics["style"], style)
 
     def test_coach_quality_changes_team_effects_and_is_reproducible(self) -> None:
         weak_coach = {
@@ -437,7 +613,7 @@ class MatchEngineTests(unittest.TestCase):
                 "palmeiras",
                 "career-seed",
                 "fixture-tactics-invalid",
-                home_tactics={"formation": "4-5-1", "style": "balanced"},
+                home_tactics={"formation": "4-5-9", "style": "balanced"},
             )
 
 

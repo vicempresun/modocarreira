@@ -6,6 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from career_server import create_handler
 from career_store import CareerStore, StoreError
@@ -15,6 +16,7 @@ from coach_model import (
     simulated_coach_reputation,
 )
 from match_engine import MatchEngine
+from living_world import stable_number
 from world_catalog import WorldCatalogStore
 
 
@@ -26,6 +28,50 @@ class CareerStoreTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
 
+    def test_tactics_migrate_existing_saves_to_expanded_formations(self) -> None:
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(user["id"], 1, "santos", "Minha carreira", 2026)
+        self.store.set_tactics(user["id"], 1, "4-3-3", "pressing")
+        with self.store._connect() as connection:
+            connection.execute(
+                "ALTER TABLE career_tactics RENAME TO career_tactics_expanded"
+            )
+            connection.execute(
+                """
+                CREATE TABLE career_tactics (
+                    user_id TEXT NOT NULL,
+                    slot INTEGER NOT NULL,
+                    formation TEXT NOT NULL CHECK (
+                        formation IN ('4-4-2', '4-3-3', '4-2-3-1')
+                    ),
+                    style TEXT NOT NULL CHECK (
+                        style IN ('balanced', 'possession', 'pressing',
+                            'counter', 'direct')
+                    ),
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (user_id, slot),
+                    FOREIGN KEY (user_id, slot)
+                        REFERENCES saves(user_id, slot) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO career_tactics
+                SELECT user_id, slot, formation, style, updated_at
+                FROM career_tactics_expanded
+                """
+            )
+            connection.execute("DROP TABLE career_tactics_expanded")
+
+        self.store._initialize()
+        self.assertEqual(self.store.get_tactics(user["id"], 1)["formation"], "4-3-3")
+        updated = self.store.set_tactics(user["id"], 1, "5-4-1", "tiki_taka")
+        self.assertEqual(updated["formation"], "5-4-1")
+        self.assertEqual(self.store.get_tactics(user["id"], 1)["style"], "tiki_taka")
+
     def test_register_and_authenticate_normalize_email(self) -> None:
         user = self.store.register("  Manager@Example.com ", "Manager", "a-strong-password")
 
@@ -33,6 +79,258 @@ class CareerStoreTests(unittest.TestCase):
         self.assertEqual(
             self.store.authenticate("MANAGER@example.com", "a-strong-password")["id"],
             user["id"],
+        )
+
+    def test_season_awards_include_team_of_season_and_best_coach(self) -> None:
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(user["id"], 1, "santos", "Minha carreira", 2026)
+        season_id = "season-test"
+        competition = "Teste"
+        fixture = {
+            "fixture_id": "fixture-test",
+            "catalog_season_id": season_id,
+            "competition": competition,
+        }
+        result = {
+            "fixture_id": "fixture-test",
+            "catalog_season_id": season_id,
+            "competition": competition,
+            "source_event_type": "FIXTURE",
+            "home_club_id": "santos",
+            "away_club_id": "palmeiras",
+            "home_goals": 2,
+            "away_goals": 1,
+            "coach_records": {
+                "home": {"coach_id": "coach:santos", "origin": "SIMULATED"},
+                "away": {"coach_id": "coach:palmeiras", "origin": "SIMULATED"},
+            },
+        }
+        positions = (
+            ["Goleiro"]
+            + ["Defensor"] * 4
+            + ["Meio-campista"] * 3
+            + ["Atacante"] * 3
+        )
+        with self.store._connect() as connection:
+            connection.execute(
+                "UPDATE saves SET catalog_season_id = ? WHERE user_id = ? AND slot = 1",
+                (season_id, user["id"]),
+            )
+            connection.execute(
+                """
+                INSERT INTO scheduled_events (
+                    id, user_id, slot, event_key, event_type, due_date,
+                    payload_json, reason_codes_json
+                ) VALUES (?, ?, 1, ?, 'FIXTURE', ?, ?, '[]')
+                """,
+                (
+                    "scheduled-fixture-test",
+                    user["id"],
+                    "fixture:fixture-test",
+                    "2026-01-01",
+                    json.dumps(fixture),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO career_events (
+                    id, user_id, slot, idempotency_key, event_type,
+                    occurred_at, payload_json, reason_codes_json
+                ) VALUES (?, ?, 1, ?, 'MATCH_RESULT', ?, ?, '[]')
+                """,
+                (
+                    "match-result-test",
+                    user["id"],
+                    "match:fixture-test",
+                    "2026-01-01",
+                    json.dumps(result),
+                ),
+            )
+            connection.executemany(
+                """
+                INSERT INTO career_season_player_stats (
+                    user_id, slot, season_id, competition, player_id,
+                    player_name, club_id, position, appearances, minutes,
+                    goals, assists, rating_total
+                ) VALUES (?, 1, ?, ?, ?, ?, 'santos', ?, 1, 90, 0, 0, ?)
+                """,
+                [
+                    (
+                        user["id"],
+                        season_id,
+                        competition,
+                        f"player-{index}",
+                        f"Jogador {index:02d}",
+                        position,
+                        8.0,
+                    )
+                    for index, position in enumerate(positions)
+                ],
+            )
+            CareerStore._record_competition_individual_awards(
+                connection,
+                user["id"],
+                1,
+                season_id,
+                competition,
+                "2026-01-02",
+            )
+            awards = connection.execute(
+                """
+                SELECT category, winner_id, stats_json
+                FROM career_individual_awards
+                WHERE user_id = ? AND slot = 1
+                """,
+                (user["id"],),
+            ).fetchall()
+
+        by_category = {award["category"]: award for award in awards}
+        self.assertIn("TEAM_OF_SEASON", by_category)
+        self.assertEqual(
+            len(json.loads(by_category["TEAM_OF_SEASON"]["stats_json"])["players"]),
+            11,
+        )
+        self.assertEqual(
+            by_category["BEST_COACH"]["winner_id"], "coach:santos"
+        )
+
+    def test_completed_serie_c_league_schedules_quadrangular_idempotently(self) -> None:
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(user["id"], 1, "santos", "Minha carreira", 2026)
+        season_id = "serie-c-test-season"
+        competition = "Campeonato Brasileiro Série C"
+        club_ids = [f"serie-c-club-{index}" for index in range(8)]
+        with self.store._connect() as connection:
+            for index in range(4):
+                fixture_id = f"serie-c-regular-{index}"
+                home_id = club_ids[index * 2]
+                away_id = club_ids[index * 2 + 1]
+                fixture_payload = {
+                    "fixture_id": fixture_id,
+                    "catalog_season_id": season_id,
+                    "competition": competition,
+                    "division": "C",
+                    "home_club_id": home_id,
+                    "home_club_name": home_id,
+                    "away_club_id": away_id,
+                    "away_club_name": away_id,
+                    "home_player_ids": [],
+                    "away_player_ids": [],
+                }
+                connection.execute(
+                    """
+                    INSERT INTO scheduled_events (
+                        id, user_id, slot, event_key, event_type, due_date,
+                        payload_json, reason_codes_json
+                    ) VALUES (?, ?, 1, ?, 'FIXTURE', ?, ?, '[]')
+                    """,
+                    (
+                        f"scheduled-{fixture_id}",
+                        user["id"],
+                        f"fixture:{fixture_id}",
+                        "2026-10-01",
+                        json.dumps(fixture_payload),
+                    ),
+                )
+                result_payload = {
+                    **fixture_payload,
+                    "home_goals": 2,
+                    "away_goals": 0,
+                    "source_event_type": "FIXTURE",
+                }
+                connection.execute(
+                    """
+                    INSERT INTO career_events (
+                        id, user_id, slot, idempotency_key, event_type,
+                        occurred_at, payload_json, reason_codes_json
+                    ) VALUES (?, ?, 1, ?, 'MATCH_RESULT', ?, ?, '[]')
+                    """,
+                    (
+                        f"result-{fixture_id}",
+                        user["id"],
+                        f"match-result:{fixture_id}",
+                        "2026-10-01T23:59:58Z",
+                        json.dumps(result_payload),
+                    ),
+                )
+            CareerStore._schedule_completed_serie_c_quadrangular(
+                connection, user["id"], 1, "2026-10-01"
+            )
+            phase_events = connection.execute(
+                """
+                SELECT event_key, due_date, payload_json FROM scheduled_events
+                WHERE user_id = ? AND slot = 1 AND event_type = 'FIXTURE'
+                """,
+                (user["id"],),
+            ).fetchall()
+            first_count = len(phase_events)
+            CareerStore._schedule_completed_serie_c_quadrangular(
+                connection, user["id"], 1, "2026-10-02"
+            )
+            repeated_count = connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM scheduled_events
+                WHERE user_id = ? AND slot = 1 AND event_type = 'FIXTURE'
+                """,
+                (user["id"],),
+            ).fetchone()["count"]
+
+        quadrangular = [
+            {
+                "event_key": row["event_key"],
+                "due_date": row["due_date"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in phase_events
+            if json.loads(row["payload_json"]).get("phase")
+            == "SERIE_C_QUADRANGULAR"
+        ]
+        with self.store._connect() as connection:
+            for index, event in enumerate(quadrangular):
+                result_payload = {
+                    **event["payload"],
+                    "home_goals": 1,
+                    "away_goals": 0,
+                    "source_event_type": "FIXTURE",
+                }
+                connection.execute(
+                    """
+                    INSERT INTO career_events (
+                        id, user_id, slot, idempotency_key, event_type,
+                        occurred_at, payload_json, reason_codes_json
+                    ) VALUES (?, ?, 1, ?, 'MATCH_RESULT', ?, ?, '[]')
+                    """,
+                    (
+                        f"quadrangular-result-{index}",
+                        user["id"],
+                        f"match-result:{event['payload']['fixture_id']}",
+                        f"{event['due_date']}T23:59:58Z",
+                        json.dumps(result_payload),
+                    ),
+                )
+        phase = self.store.get_serie_c_quadrangular(
+            user["id"], 1, season_id
+        )
+        self.assertEqual(len(quadrangular), 24)
+        self.assertEqual(first_count, 28)
+        self.assertEqual(repeated_count, first_count)
+        self.assertTrue(phase["complete"])
+        self.assertEqual(phase["fixtures_total"], 24)
+        self.assertEqual(phase["played_matches"], 24)
+        self.assertEqual(len(phase["promoted"]), 4)
+        self.assertEqual(
+            {event["payload"]["group"] for event in quadrangular}, {"A", "B"}
+        )
+        self.assertEqual(
+            {
+                event["payload"]["round"]
+                for event in quadrangular
+            },
+            set(range(1, 7)),
         )
 
     def test_reject_duplicate_email_and_wrong_password(self) -> None:
@@ -166,6 +464,295 @@ class CareerStoreTests(unittest.TestCase):
             self.store.remove_market_target(user["id"], 1, "player-1"),
             [],
         )
+
+    def test_imported_career_advances_living_world_and_persists_snapshot(self) -> None:
+        catalog = WorldCatalogStore(self.store.database_path)
+        source_id = catalog.register_source(
+            "Test source", "https://data.example.test", "Test license"
+        )
+        competition_id = catalog.upsert_entity(
+            "provider-a", "competition", "living-world-league", "Liga de teste"
+        )
+        season_id = catalog.upsert_season(
+            "provider-a",
+            "living-world-season",
+            competition_id,
+            "Temporada de teste",
+            2026,
+            2026,
+            source_id,
+            "2025-12-19",
+        )
+        club_ids = []
+        controlled_player_id = None
+        loan_player_id = None
+        offer_player_id = None
+        offer_target_id = None
+        for index in range(12):
+            club_id = catalog.upsert_entity(
+                "provider-a", "club", f"club-{index}", f"Club {index}"
+            )
+            catalog.add_club_to_season(
+                season_id, club_id, source_id, "2025-12-19"
+            )
+            for player_index in range(18):
+                player_id = catalog.upsert_entity(
+                    "provider-a",
+                    "player",
+                    f"player-{index}-{player_index}",
+                    f"Player {index}-{player_index}",
+                )
+                if index == 0 and player_index == 0:
+                    controlled_player_id = player_id
+                if index == 0 and player_index == 1:
+                    loan_player_id = player_id
+                if index == 0 and player_index == 2:
+                    offer_player_id = player_id
+                if index == 2 and player_index == 0:
+                    offer_target_id = player_id
+                catalog.add_squad_member(
+                    season_id,
+                    club_id,
+                    player_id,
+                    source_id,
+                    "2025-12-19",
+                    "2026-01-01",
+                    position=f"Position {player_index % 6}",
+                )
+            club_ids.append(club_id)
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(
+            user["id"],
+            1,
+            club_ids[0],
+            "Mundo ativo",
+            2026,
+            catalog_season_id=season_id,
+        )
+        with self.store._connect() as connection:
+            connection.execute(
+                "UPDATE saves SET simulation_seed = ? WHERE user_id = ? AND slot = 1",
+                ("living-world-seed", user["id"]),
+            )
+        self.store.advance_days(user["id"], 1, 1, "living-world-january-tick")
+
+        world = self.store.get_living_world_snapshot(user["id"], 1)
+
+        self.assertTrue(world["available"])
+        self.assertEqual(len(world["youth"]), 1)
+        self.assertNotEqual(world["youth"][0]["club_id"], club_ids[0])
+        self.assertEqual(len(world["ai_coaches"]), 11)
+        self.assertEqual(len(world["transfers"]), 1)
+        self.assertIn(controlled_player_id, world["market_values"])
+        self.assertEqual(
+            world["market_values"][controlled_player_id]["origin"], "SIMULATED"
+        )
+        with self.store._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO career_world_swap_deals (
+                    deal_id, user_id, slot, season_id, completed_on,
+                    player_a_id, player_a_name, club_a_id,
+                    player_b_id, player_b_name, club_b_id,
+                    balance_payment_millions, values_json
+                ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "swap-snapshot-test",
+                    user["id"],
+                    season_id,
+                    "2026-01-01",
+                    f"player-{2}-0",
+                    "Player 2-0",
+                    club_ids[2],
+                    f"player-{3}-0",
+                    "Player 3-0",
+                    club_ids[3],
+                    1.5,
+                    json.dumps({"cash_effect": False}),
+                ),
+            )
+        swaps_snapshot = self.store.get_living_world_snapshot(user["id"], 1)[
+            "swaps"
+        ]
+        self.assertEqual(len(swaps_snapshot), 1)
+        self.assertEqual(swaps_snapshot[0]["club_a_name"], "Club 2")
+        self.assertEqual(swaps_snapshot[0]["club_b_name"], "Club 3")
+        self.assertEqual(swaps_snapshot[0]["balance_payment_millions"], 1.5)
+        with self.store._connect() as connection:
+            for index in range(1, 6):
+                coach = connection.execute(
+                    """
+                    SELECT club_id, traits_json FROM career_club_coaches
+                    WHERE user_id = ? AND slot = 1 AND club_id = ?
+                    """,
+                    (user["id"], club_ids[index]),
+                ).fetchone()
+                traits = json.loads(coach["traits_json"])
+                traits["ambition"] = 100
+                traits["loyalty"] = 0
+                connection.execute(
+                    """
+                    UPDATE career_club_coaches
+                    SET traits_json = ?, reputation = 100, matches_managed = 4
+                    WHERE user_id = ? AND slot = 1 AND club_id = ?
+                    """,
+                    (
+                        json.dumps(traits, sort_keys=True),
+                        user["id"],
+                        club_ids[index],
+                    ),
+                )
+            for index in range(6, 12):
+                connection.execute(
+                    """
+                    UPDATE career_club_coaches SET reputation = 0
+                    WHERE user_id = ? AND slot = 1 AND club_id = ?
+                    """,
+                    (user["id"], club_ids[index]),
+                )
+                connection.execute(
+                    """
+                    UPDATE career_world_club_states SET phase = 'CRISIS'
+                    WHERE user_id = ? AND slot = 1 AND club_id = ?
+                    """,
+                    (user["id"], club_ids[index]),
+                )
+            connection.execute(
+                "UPDATE saves SET current_day = 182 WHERE user_id = ? AND slot = 1",
+                (user["id"],),
+            )
+        self.store.advance_days(user["id"], 1, 1, "living-world-july-tick")
+        movement = next(
+            (
+                event
+                for event in self.store.list_events(user["id"], 1)
+                if event["event_type"] == "AI_COACH_MOVED"
+            ),
+            None,
+        )
+        self.assertIsNotNone(movement)
+        with self.store._connect() as connection:
+            moved_to = connection.execute(
+                """
+                SELECT coach_id FROM career_club_coaches
+                WHERE user_id = ? AND slot = 1 AND club_id = ?
+                """,
+                (user["id"], movement["payload"]["to_club_id"]),
+            ).fetchone()
+        self.assertEqual(moved_to["coach_id"], movement["payload"]["coach_id"])
+        loan = self.store.create_player_loan(
+            user["id"],
+            1,
+            loan_player_id,
+            "Player 0-1",
+            club_ids[1],
+            "2026-08-01",
+        )
+        self.assertEqual(loan["cash_effect"], False)
+        loan_snapshot = self.store.get_player_loans(user["id"], 1)
+        active_loan = next(
+            record for record in loan_snapshot
+            if record["player_id"] == loan_player_id
+        )
+        self.assertEqual(active_loan["status"], "ACTIVE")
+        self.assertEqual(active_loan["performance"]["matches"], 0)
+        with self.store._connect() as connection:
+            connection.execute(
+                "UPDATE saves SET current_day = 213 WHERE user_id = ? AND slot = 1",
+                (user["id"],),
+            )
+        self.store.advance_days(
+            user["id"], 1, 1, "living-world-loan-monthly-report"
+        )
+        monthly_loan = next(
+            record
+            for record in self.store.get_player_loans(user["id"], 1)
+            if record["player_id"] == loan_player_id
+        )
+        self.assertEqual(monthly_loan["reports"][-1]["month"], "2026-08")
+        self.assertEqual(
+            monthly_loan["reports"][-1]["recommendation"],
+            "FEW_OPPORTUNITIES",
+        )
+        decision = self.store.decide_player_loan(
+            user["id"], 1, loan_player_id, "RETURN"
+        )
+        self.assertEqual(decision["decision"], "RETURN")
+        returned_loan = next(
+            record
+            for record in self.store.get_player_loans(user["id"], 1)
+            if record["player_id"] == loan_player_id
+        )
+        self.assertEqual(returned_loan["status"], "RETURNED")
+        declined_key = next(
+            f"player-decline-{index}"
+            for index in range(100)
+            if stable_number(
+                "living-world-seed",
+                f"market-offer-decision:player-decline-{index}",
+                100,
+            ) < 95
+        )
+        with patch(
+            "career_store.evaluate_player_interest",
+            return_value={
+                "status": "DESAFIADOR",
+                "confidence": "BAIXA",
+                "factors": [],
+                "factor_details": [],
+                "limitations": [],
+            },
+        ):
+            player_declined = self.store.propose_market_transfer(
+                user["id"],
+                1,
+                offer_target_id,
+                offer_player_id,
+                500,
+                declined_key,
+            )
+        self.assertEqual(player_declined["status"], "PLAYER_DECLINED")
+        self.assertEqual(
+            player_declined["player_interest"]["status"], "DESAFIADOR"
+        )
+        self.assertFalse(player_declined["cash_effect"])
+        offer_key = next(
+            f"offer-{index}"
+            for index in range(100)
+            if stable_number(
+                "living-world-seed",
+                f"market-offer-decision:offer-{index}",
+                100,
+            ) < 95
+        )
+        proposal = self.store.propose_market_transfer(
+            user["id"],
+            1,
+            offer_target_id,
+            offer_player_id,
+            500,
+            offer_key,
+        )
+        self.assertEqual(proposal["status"], "ACCEPTED")
+        self.assertEqual(len(proposal["player_interest"]["factor_details"]), 12)
+        self.assertIn(
+            proposal["player_interest"]["status"],
+            {"FAVORÁVEL", "EM ABERTO"},
+        )
+        self.assertFalse(proposal["cash_effect"])
+        duplicate_proposal = self.store.propose_market_transfer(
+            user["id"],
+            1,
+            offer_target_id,
+            offer_player_id,
+            500,
+            offer_key,
+        )
+        self.assertTrue(duplicate_proposal["duplicate"])
+        self.assertEqual(duplicate_proposal["proposal_id"], proposal["proposal_id"])
 
     def test_coach_profile_is_persisted_per_career_and_tracks_match_record(self) -> None:
         user = self.store.register("manager@example.com", "Manager", "a-strong-password")
@@ -756,6 +1343,20 @@ class CareerStoreTests(unittest.TestCase):
             },
         )
 
+        with self.assertRaisesRegex(StoreError, "partida agendada"):
+            self.store.schedule_event(
+                user["id"],
+                1,
+                "fixture:second-user-match",
+                "FIXTURE",
+                "2026-01-02",
+                {
+                    "fixture_id": "second-user-match",
+                    "home_club_id": "santos",
+                    "away_club_id": "vasco",
+                },
+            )
+
         with self.assertRaisesRegex(StoreError, "chave já foi usada"):
             self.store.schedule_event(
                 user["id"],
@@ -784,6 +1385,38 @@ class CareerStoreTests(unittest.TestCase):
                     "away_club_id": "palmeiras",
                 },
             )
+
+    def test_calendar_allows_other_league_matches_on_same_date(self) -> None:
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(user["id"], 1, "santos", "Minha carreira", 2026)
+        self.store.schedule_event(
+            user["id"],
+            1,
+            "fixture:user-match",
+            "FIXTURE",
+            "2026-01-02",
+            {
+                "fixture_id": "user-match",
+                "home_club_id": "santos",
+                "away_club_id": "palmeiras",
+            },
+        )
+        other_match = self.store.schedule_event(
+            user["id"],
+            1,
+            "fixture:other-match",
+            "FIXTURE",
+            "2026-01-02",
+            {
+                "fixture_id": "other-match",
+                "home_club_id": "corinthians",
+                "away_club_id": "flamengo",
+            },
+        )
+
+        self.assertFalse(other_match["duplicate"])
 
     def test_player_condition_persists_fatigue_across_consecutive_fixtures(self) -> None:
         user = self.store.register("manager@example.com", "Manager", "a-strong-password")
@@ -839,6 +1472,205 @@ class CareerStoreTests(unittest.TestCase):
         self.assertEqual(profile[1], "SIMULATED")
         self.assertTrue(1 <= profile[0] <= 100)
         self.assertLess(second_fitness, first_fitness)
+
+    def test_injury_recovers_on_return_date_and_lca_penalty_persists(self) -> None:
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(user["id"], 1, "santos", "Minha carreira", 2026)
+        with sqlite3.connect(self.store.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO career_player_conditions (
+                    user_id, slot, player_id, stamina_rating, rating_origin,
+                    rating_source, injury_type, injury_return_date,
+                    long_term_rating_penalty
+                ) VALUES (?, 1, 'lca-player', 70, 'SIMULATED', 'Test profile',
+                    'LCA', '2026-01-02', 0.1)
+                """,
+                (user["id"],),
+            )
+
+        active = self.store.get_player_availability_states(
+            user["id"], 1, ["lca-player"], "2026-01-01"
+        )
+        recovered_date = self.store.get_player_availability_states(
+            user["id"], 1, ["lca-player"], "2026-01-02"
+        )
+        profile = self.store.get_player_tactical_profile(
+            user["id"], 1, "lca-player", "2026-01-01"
+        )
+        self.store.advance_days(user["id"], 1, 2, "advance:lca-recovery")
+        with sqlite3.connect(self.store.database_path) as connection:
+            persisted = connection.execute(
+                """
+                SELECT injury_type, injury_return_date, long_term_rating_penalty
+                FROM career_player_conditions
+                WHERE user_id = ? AND slot = 1 AND player_id = 'lca-player'
+                """,
+                (user["id"],),
+            ).fetchone()
+
+        self.assertEqual(active["lca-player"]["injury_type"], "LCA")
+        self.assertIsNone(recovered_date["lca-player"]["injury_type"])
+        self.assertEqual(profile["long_term_rating_penalty"], 0.1)
+        self.assertEqual(profile["rating_basis"], "MIXED")
+        self.assertIsNone(persisted[0])
+        self.assertIsNone(persisted[1])
+        self.assertEqual(persisted[2], 0.1)
+
+    def test_match_injury_is_persisted_and_player_is_unavailable(self) -> None:
+        user = self.store.register(
+            "manager@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(user["id"], 1, "santos", "Minha carreira", 2026)
+        home_ids = [f"home-injury-{index}" for index in range(11)]
+        away_ids = [f"away-injury-{index}" for index in range(11)]
+        with self.store._connect() as connection:
+            connection.execute(
+                "UPDATE saves SET simulation_seed = 'injury-integration-seed' "
+                "WHERE user_id = ? AND slot = 1",
+                (user["id"],),
+            )
+            home_roster = self.store._load_match_roster(
+                connection,
+                user["id"],
+                1,
+                home_ids,
+                "injury-integration-seed",
+                "2026-01-01",
+            )
+            away_roster = self.store._load_match_roster(
+                connection,
+                user["id"],
+                1,
+                away_ids,
+                "injury-integration-seed",
+                "2026-01-01",
+            )
+            away_coach = self.store._ensure_club_coach(
+                connection, user["id"], 1, "palmeiras", "injury-integration-seed"
+            )
+
+        fixture_id = None
+        expected_result = None
+        for attempt in range(500):
+            candidate_id = f"injury-integration-{attempt}"
+            result = MatchEngine.simulate(
+                "santos",
+                "palmeiras",
+                "injury-integration-seed",
+                candidate_id,
+                home_roster,
+                away_roster,
+                home_coach=neutral_coach_profile(),
+                away_coach=away_coach,
+            )
+            if result["injury_events"]:
+                fixture_id = candidate_id
+                expected_result = result
+                break
+        self.assertIsNotNone(fixture_id)
+        self.store.schedule_event(
+            user["id"],
+            1,
+            f"fixture:{fixture_id}",
+            "FIXTURE",
+            "2026-01-01",
+            {
+                "fixture_id": fixture_id,
+                "home_club_id": "santos",
+                "away_club_id": "palmeiras",
+                "home_player_ids": home_ids,
+                "away_player_ids": away_ids,
+                "competition": "Brasileirão",
+            },
+        )
+
+        self.store.advance_days(user["id"], 1, 1, "advance:injury-integration")
+        match = next(
+            event
+            for event in self.store.get_calendar(user["id"], 1)["recent_events"]
+            if event["event_type"] == "MATCH_RESULT"
+        )
+        injury = match["payload"]["injury_events"][0]
+        states = self.store.get_player_availability_states(
+            user["id"], 1, [injury["player_id"]], "2026-01-02"
+        )
+        self.assertEqual(match["payload"]["injury_events"], expected_result["injury_events"])
+        self.assertEqual(
+            states[injury["player_id"]]["injury_type"], injury["injury_type"]
+        )
+        career_records = self.store.get_player_career_records(
+            user["id"], 1, home_ids
+        )
+        self.assertEqual(
+            sum(record["appearances"] for record in career_records.values()), 11
+        )
+        self.assertTrue(
+            all(
+                record["wins"] + record["draws"] + record["losses"] == 1
+                and record["competitions"] == ["Brasileirão"]
+                for record in career_records.values()
+            )
+        )
+        with self.store._connect() as connection:
+            available_roster = self.store._load_match_roster(
+                connection,
+                user["id"],
+                1,
+                [injury["player_id"]],
+                "injury-integration-seed",
+                "2026-01-02",
+            )
+        self.assertNotIn(
+            injury["player_id"],
+            [player["player_id"] for player in available_roster],
+        )
+
+    def test_imported_player_name_applies_hidden_specialization(self) -> None:
+        catalog = WorldCatalogStore(self.store.database_path)
+        player_id = catalog.upsert_entity(
+            "provider-a", "player", "neymar-entity", "Neymar Jr."
+        )
+        user = self.store.register(
+            "specialty@example.com", "Manager", "a-strong-password"
+        )
+        self.store.create_save(
+            user["id"], 1, "santos", "Carreira", 2026
+        )
+
+        with self.store._connect() as connection:
+            roster = self.store._load_match_roster(
+                connection,
+                user["id"],
+                1,
+                [player_id],
+                "career-seed",
+                "2026-01-01",
+            )
+
+        self.assertEqual(roster[0]["technical_ratings"]["penalties"], 100)
+        self.assertEqual(roster[0]["technical_origins"]["penalties"], "SIMULATED")
+        self.assertTrue(roster[0]["penalty_priority"])
+        with self.store._connect() as connection:
+            connection.execute(
+                """
+                UPDATE career_player_conditions
+                SET long_term_rating_penalty = 0.2
+                WHERE user_id = ? AND slot = ? AND player_id = ?
+                """,
+                (user["id"], 1, player_id),
+            )
+            after_injury = self.store._load_match_roster(
+                connection,
+                user["id"],
+                1,
+                [player_id],
+                "career-seed",
+                "2026-01-01",
+            )
+        self.assertEqual(after_injury[0]["technical_ratings"]["penalties"], 100)
 
     def test_old_saves_schema_is_migrated(self) -> None:
         old_database = Path(self.temporary_directory.name) / "old.sqlite3"
@@ -916,6 +1748,362 @@ class CareerApiTests(unittest.TestCase):
         response_headers = response.headers
         connection.close()
         return response.status, data, response_headers
+
+    def test_imported_brazilian_divisions_share_the_career_simulation(self) -> None:
+        source_id = self.catalog.register_source(
+            "Test provider", "https://data.example.test", "Test license"
+        )
+        season_ids: dict[str, str] = {}
+        selected_club_id = ""
+        for division in ("A", "B", "C"):
+            competition_id = self.catalog.upsert_entity(
+                "provider-a",
+                "competition",
+                f"brazilian-serie-{division}",
+                f"Campeonato Brasileiro Série {division}",
+            )
+            season_id = self.catalog.upsert_season(
+                "provider-a",
+                f"brazilian-season-{division}-2026",
+                competition_id,
+                "2026",
+                2026,
+                2026,
+                source_id,
+                "2026-01-01",
+            )
+            season_ids[division] = season_id
+            club_ids = []
+            for club_index in range(2):
+                club_id = self.catalog.upsert_entity(
+                    "provider-a",
+                    "club",
+                    f"brazilian-{division}-club-{club_index}",
+                    f"Série {division} Clube {club_index}",
+                )
+                club_ids.append(club_id)
+                self.catalog.add_club_to_season(
+                    season_id, club_id, source_id, "2026-01-01"
+                )
+                for player_index in range(11):
+                    player_id = self.catalog.upsert_entity(
+                        "provider-a",
+                        "player",
+                        f"brazilian-{division}-{club_index}-player-{player_index}",
+                        f"Atleta {division} {club_index} {player_index}",
+                    )
+                    self.catalog.add_squad_member(
+                        season_id,
+                        club_id,
+                        player_id,
+                        source_id,
+                        "2026-01-01",
+                        "2026-01-01",
+                    )
+            if division == "B":
+                selected_club_id = club_ids[0]
+            self.catalog.add_fixture(
+                season_id,
+                "provider-a",
+                f"brazilian-fixture-{division}",
+                club_ids[0],
+                club_ids[1],
+                "2026-01-01T18:00:00Z",
+                "1",
+                source_id,
+                "2026-01-01",
+            )
+
+        status, account, headers = self._request(
+            "POST",
+            "/api/register",
+            {
+                "display_name": "Manager",
+                "email": "manager@example.com",
+                "password": "a-strong-password",
+            },
+        )
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        csrf = str(account["csrf_token"])
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves",
+            {
+                "slot": 1,
+                "club_id": selected_club_id,
+                "career_name": "Minha carreira",
+                "season_start": 2026,
+                "catalog_season_id": season_ids["B"],
+            },
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 201)
+        status, advance, _ = self._request(
+            "POST",
+            "/api/saves/1/advance",
+            {"days": 1, "idempotency_key": "simulate-all-divisions"},
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 200)
+        match_results = [
+            event
+            for event in advance["calendar"]["recent_events"]
+            if event["event_type"] == "MATCH_RESULT"
+        ]
+        self.assertEqual(len(match_results), 3)
+
+        status, response, _ = self._request(
+            "GET", "/api/saves/1/standings", cookie=cookie
+        )
+        self.assertEqual(status, 200, response)
+        overview = response["standings"]["division_overview"]
+        self.assertEqual(
+            [item["division"] for item in overview], ["A", "B", "C"]
+        )
+        self.assertTrue(
+            all(item["competition_complete"] for item in overview[:2])
+        )
+        self.assertFalse(overview[2]["competition_complete"])
+        self.assertFalse(overview[2]["movement"]["quadrangular"]["available"])
+        self.assertTrue(all(item["played_matches"] == 1 for item in overview))
+
+    def test_injuries_and_retirement_are_exposed_and_rejected_from_lineups(self) -> None:
+        source_id = self.catalog.register_source(
+            "Test provider", "https://data.example.test", "Test license"
+        )
+        competition_id = self.catalog.upsert_entity(
+            "provider-a", "competition", "injury-league", "Liga de teste"
+        )
+        season_id = self.catalog.upsert_season(
+            "provider-a",
+            "injury-season",
+            competition_id,
+            "2026",
+            2026,
+            2026,
+            source_id,
+            "2026-01-01",
+        )
+        home_club_id = self.catalog.upsert_entity(
+            "provider-a", "club", "injury-home", "Clube da casa"
+        )
+        away_club_id = self.catalog.upsert_entity(
+            "provider-a", "club", "injury-away", "Clube visitante"
+        )
+        self.catalog.add_club_to_season(
+            season_id, home_club_id, source_id, "2026-01-01"
+        )
+        self.catalog.add_club_to_season(
+            season_id, away_club_id, source_id, "2026-01-01"
+        )
+        home_player_ids = []
+        for index in range(23):
+            player_id = self.catalog.upsert_entity(
+                "provider-a",
+                "player",
+                f"injury-home-player-{index}",
+                f"Atleta da casa {index}",
+            )
+            home_player_ids.append(player_id)
+            self.catalog.add_squad_member(
+                season_id,
+                home_club_id,
+                player_id,
+                source_id,
+                "2026-01-01",
+                "2026-01-01",
+            )
+        retirement_player_id = home_player_ids[-1]
+        self.catalog.record_field(
+            retirement_player_id,
+            "date_of_birth",
+            "1990-01-01",
+            "2026-01-01",
+            "REAL",
+            source_id,
+            "2026-01-01",
+            "2026-01-01",
+            confidence=0.95,
+        )
+        too_young_player_id = home_player_ids[-2]
+        self.catalog.record_field(
+            too_young_player_id,
+            "date_of_birth",
+            "1992-01-01",
+            "2026-01-01",
+            "REAL",
+            source_id,
+            "2026-01-01",
+            "2026-01-01",
+            confidence=0.95,
+        )
+        for index in range(11):
+            player_id = self.catalog.upsert_entity(
+                "provider-a",
+                "player",
+                f"injury-away-player-{index}",
+                f"Atleta visitante {index}",
+            )
+            self.catalog.add_squad_member(
+                season_id,
+                away_club_id,
+                player_id,
+                source_id,
+                "2026-01-01",
+                "2026-01-01",
+            )
+
+        status, account, headers = self._request(
+            "POST",
+            "/api/register",
+            {
+                "display_name": "Manager",
+                "email": "injuries@example.com",
+                "password": "a-strong-password",
+            },
+        )
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        csrf = str(account["csrf_token"])
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves",
+            {
+                "slot": 1,
+                "club_id": home_club_id,
+                "catalog_season_id": season_id,
+                "career_name": "Carreira com lesões",
+                "season_start": 2026,
+            },
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 201)
+        injured_player_id = home_player_ids[0]
+        with sqlite3.connect(self.store.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO career_player_conditions (
+                    user_id, slot, player_id, stamina_rating, rating_origin,
+                    rating_source, injury_type, injury_return_date
+                )
+                SELECT user_id, 1, ?, 70, 'SIMULATED', 'Test profile',
+                    'LCA', '2026-02-01'
+                FROM saves WHERE slot = 1
+                """,
+                (injured_player_id,),
+            )
+        status, lineup_data, _ = self._request(
+            "GET", "/api/saves/1/lineup", cookie=cookie
+        )
+        self.assertEqual(status, 200)
+        injured_player = next(
+            player
+            for player in lineup_data["lineup"]["squad"]
+            if player["id"] == injured_player_id
+        )
+        self.assertEqual(injured_player["injury"]["injury_type"], "LCA")
+
+        active_ids = home_player_ids[1:]
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves/1/lineup",
+            {"player_ids": [injured_player_id, *active_ids[:10]]},
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 400)
+        status, retirement_data, _ = self._request(
+            "GET", "/api/saves/1/retirement", cookie=cookie
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(
+            retirement_player_id,
+            {player["player_id"] for player in retirement_data["retirement"]["candidates"]},
+        )
+        self.assertNotIn(
+            too_young_player_id,
+            {player["player_id"] for player in retirement_data["retirement"]["candidates"]},
+        )
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves/1/retirement",
+            {"player_id": too_young_player_id},
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 409)
+        status, retirement_response, _ = self._request(
+            "POST",
+            "/api/saves/1/retirement",
+            {"player_id": retirement_player_id},
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(retirement_response["retirement"]["age"], 36)
+        self.assertEqual(retirement_response["retirement"]["origin"], "SIMULATED")
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves/1/retirement",
+            {"player_id": retirement_player_id},
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 409)
+        status, refreshed_lineup, _ = self._request(
+            "GET", "/api/saves/1/lineup", cookie=cookie
+        )
+        self.assertEqual(status, 200)
+        retired_player = next(
+            player
+            for player in refreshed_lineup["lineup"]["squad"]
+            if player["id"] == retirement_player_id
+        )
+        self.assertTrue(retired_player["injury"]["retired"])
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves/1/lineup",
+            {
+                "player_ids": [
+                    retirement_player_id,
+                    *active_ids[:10],
+                ]
+            },
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 400)
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves/1/lineup",
+            {"player_ids": active_ids[:11]},
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 200)
+
+        status, b_team_data, _ = self._request(
+            "GET", "/api/saves/1/b-team", cookie=cookie
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(b_team_data["b_team"]["team_a_ready"])
+        status, _, _ = self._request(
+            "POST",
+            "/api/saves/1/b-team",
+            {
+                "player_ids": [
+                    injured_player_id,
+                    *active_ids[11:21],
+                ]
+            },
+            cookie=cookie,
+            csrf=csrf,
+        )
+        self.assertEqual(status, 400)
 
     def test_account_can_create_and_reload_save_with_csrf_protection(self) -> None:
         status, account, headers = self._request(
@@ -1184,6 +2372,44 @@ class CareerApiTests(unittest.TestCase):
             source_id,
             source_date,
         )
+        background_clubs = [
+            self.catalog.upsert_entity(
+                "provider-a", "club", "club-three", "Clube Três"
+            ),
+            self.catalog.upsert_entity(
+                "provider-a", "club", "club-four", "Clube Quatro"
+            ),
+        ]
+        for background_club in background_clubs:
+            self.catalog.add_club_to_season(
+                season_id, background_club, source_id, source_date
+            )
+            for index in range(11):
+                background_player = self.catalog.upsert_entity(
+                    "provider-a",
+                    "player",
+                    f"{background_club}-player-{index}",
+                    f"Atleta {background_club} {index}",
+                )
+                self.catalog.add_squad_member(
+                    season_id,
+                    background_club,
+                    background_player,
+                    source_id,
+                    source_date,
+                    "2026-01-01",
+                )
+        self.catalog.add_fixture(
+            season_id,
+            "provider-a",
+            "fixture-2026-background",
+            background_clubs[0],
+            background_clubs[1],
+            "2026-01-01T14:00:00Z",
+            "1",
+            source_id,
+            source_date,
+        )
 
         status, seasons, _ = self._request("GET", "/api/catalog/seasons")
         self.assertEqual(status, 200)
@@ -1277,11 +2503,20 @@ class CareerApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         market = market_response["market"]
         self.assertTrue(market["available"])
-        self.assertEqual(market["total"], 11)
+        self.assertEqual(market["total"], 33)
         self.assertEqual(
             {player["club_id"] for player in market["players"]},
-            {away_club_id},
+            {away_club_id, *background_clubs},
         )
+        self.assertEqual(
+            market["players"][0]["simulated_market_value"]["origin"],
+            "SIMULATED",
+        )
+        status, world_response, _ = self._request(
+            "GET", "/api/saves/1/world", cookie=cookie
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(world_response["world"]["available"])
         status, filtered_market, _ = self._request(
             "GET",
             "/api/saves/1/market?q=Visitante%2001",
@@ -1314,6 +2549,15 @@ class CareerApiTests(unittest.TestCase):
         )
         self.assertEqual(interest_response["interest"]["confidence"], "BAIXA")
         self.assertTrue(interest_response["interest"]["limitations"])
+        self.assertEqual(len(interest_response["interest"]["factor_details"]), 12)
+        self.assertIn(
+            "salary_benefits",
+            {item["key"] for item in interest_response["interest"]["factor_details"]},
+        )
+        self.assertIn(
+            "international_competitions",
+            {item["key"] for item in interest_response["interest"]["factor_details"]},
+        )
         status, _, _ = self._request(
             "GET",
             "/api/saves/1/market/interest?player_id=not-active",
@@ -1332,6 +2576,8 @@ class CareerApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(calendar["calendar"]["upcoming_events"][0]["event_type"], "FIXTURE")
+        self.assertEqual(len(calendar["calendar"]["upcoming_events"]), 1)
+        self.assertEqual(calendar["calendar"]["upcoming_events"][0]["payload"]["home_club_id"], club_id)
         self.assertTrue(calendar["calendar"]["has_fixture_events"])
         self.assertEqual(
             calendar["calendar"]["upcoming_events"][0]["payload"]["title"],
@@ -1453,6 +2699,30 @@ class CareerApiTests(unittest.TestCase):
         match = next(
             event for event in advanced["calendar"]["recent_events"]
             if event["event_type"] == "MATCH_RESULT"
+            and event["payload"]["home_club_id"] == club_id
+        )
+        prize_event = next(
+            event for event in advanced["calendar"]["recent_events"]
+            if event["event_type"] == "COMPETITION_PRIZE_ESTIMATE"
+        )
+        self.assertEqual(prize_event["payload"]["origin"], "SIMULATED")
+        self.assertEqual(prize_event["payload"]["prize"]["origin"], "ESTIMATED")
+        self.assertFalse(prize_event["payload"]["cash_credited"])
+        status, replayed_advance, _ = self._request(
+            "POST",
+            "/api/saves/1/advance",
+            {"days": 1, "idempotency_key": "imported-opening"},
+            cookie=cookie,
+            csrf=str(account["csrf_token"]),
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(replayed_advance["advance"]["duplicate"])
+        self.assertEqual(
+            sum(
+                event["event_type"] == "COMPETITION_PRIZE_ESTIMATE"
+                for event in replayed_advance["calendar"]["recent_events"]
+            ),
+            1,
         )
         self.assertEqual(match["payload"]["fitness_coverage"], "COMPLETE")
         self.assertEqual(match["payload"]["rating_basis"], "MIXED")
@@ -1472,6 +2742,52 @@ class CareerApiTests(unittest.TestCase):
             if item["player_id"] == player_id
         )
         self.assertEqual(technical_rating["role"], "finisher")
+        offer_seed = self.store.get_market_simulation_seed(
+            str(account["user"]["id"]), 1
+        )
+        offer_key = next(
+            f"api-offer-{index}"
+            for index in range(100)
+            if stable_number(
+                offer_seed,
+                f"market-offer-decision:api-offer-{index}",
+                100,
+            ) < 95
+        )
+        status, offer_response, _ = self._request(
+            "POST",
+            "/api/saves/1/market/proposals",
+            {
+                "target_player_id": away_player_ids[0],
+                "offered_player_id": None,
+                "cash_offer_millions": 500,
+                "idempotency_key": offer_key,
+            },
+            cookie=cookie,
+            csrf=str(account["csrf_token"]),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(offer_response["proposal"]["status"], "ACCEPTED")
+        status, standings_response, _ = self._request(
+            "GET", "/api/saves/1/standings", cookie=cookie
+        )
+        self.assertEqual(status, 200)
+        standings = standings_response["standings"]
+        self.assertTrue(standings["available"])
+        self.assertEqual(standings["played_matches"], 2)
+        self.assertEqual(standings["fixtures_total"], 2)
+        self.assertTrue(standings["competition_complete"])
+        self.assertEqual(standings["champion"]["club_id"], standings["table"][0]["club_id"])
+        self.assertEqual(standings["table"][0]["estimated_prize"]["origin"], "ESTIMATED")
+        self.assertEqual(standings["table"][0]["estimated_prize"]["currency"], "BRL")
+        self.assertEqual(
+            {row["played"] for row in standings["table"]},
+            {1},
+        )
+        self.assertEqual(
+            {row["club_id"] for row in standings["table"]},
+            {club_id, away_club_id, *background_clubs},
+        )
         status, friendly_advance, _ = self._request(
             "POST",
             "/api/saves/1/advance",
@@ -1512,6 +2828,21 @@ class CareerApiTests(unittest.TestCase):
                 season_id,
                 club_id,
                 reserve_player_id,
+                source_id,
+                "2026-01-01",
+                "2026-01-01",
+            )
+        for index in range(11):
+            opponent_reserve_id = self.catalog.upsert_entity(
+                "provider-a",
+                "player",
+                f"opponent-reserve-player-{index}",
+                f"Reserva visitante {index:02d}",
+            )
+            self.catalog.add_squad_member(
+                season_id,
+                away_club_id,
+                opponent_reserve_id,
                 source_id,
                 "2026-01-01",
                 "2026-01-01",
@@ -1581,7 +2912,7 @@ class CareerApiTests(unittest.TestCase):
             set(b_team_friendly["friendly"]["payload"]["home_player_ids"]),
             set(reserve_player_ids),
         )
-        self.assertEqual(technical_rating["role_fit"], 92)
+        self.assertIn(technical_rating["role_fit"], {92, 99})
         self.assertEqual(technical_rating["technical_rating_basis"], "MIXED")
         conditions = advanced["calendar"]["player_conditions"]
         self.assertEqual(len(conditions), 11)

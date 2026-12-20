@@ -181,6 +181,62 @@ class PlayerInterestTests(unittest.TestCase):
             any("não substitui confirmação jurídica" in item for item in long["limitations"])
         )
 
+    def test_twelve_factors_are_reported_and_simulated_context_changes_interest(self) -> None:
+        seed = "save-seed"
+        player_id = "player-1"
+        favorable_preferences = player_market_preferences(seed, player_id)
+        favorable_preferences.update({
+            key: 1.0
+            for key in (
+                "salary_benefits", "star_teammates", "friendship",
+                "coach_relationship", "sporting_project", "favorite_club",
+                "prestige", "international_competitions", "title_prospects",
+                "career_stage",
+            )
+        })
+        favorable_preferences["stability"] = 0.5
+        factors = {
+            key: 1.0
+            for key in (
+                "salary_benefits", "star_teammates", "friendship",
+                "coach_relationship", "sporting_project", "favorite_club",
+                "prestige", "international_competitions", "title_prospects",
+                "career_stage",
+            )
+        }
+        reverse_factors = {key: 1.0 - value for key, value in factors.items()}
+
+        favorable = evaluate_player_interest(
+            favorable_preferences, None, None, None, None,
+            market_factors=factors,
+        )
+        unfavorable = evaluate_player_interest(
+            favorable_preferences, None, None, None, None,
+            market_factors=reverse_factors,
+        )
+
+        self.assertEqual(len(favorable["factor_details"]), 12)
+        self.assertEqual(favorable["status"], "FAVORÁVEL")
+        self.assertEqual(unfavorable["status"], "DESAFIADOR")
+        self.assertEqual(
+            next(
+                item for item in favorable["factor_details"]
+                if item["key"] == "international_competitions"
+            )["origin"],
+            "SIMULATED",
+        )
+
+    def test_unknown_market_factors_are_not_silently_accepted(self) -> None:
+        with self.assertRaisesRegex(ValueError, "desconhecidos"):
+            evaluate_player_interest(
+                player_market_preferences("save", "player"),
+                None,
+                None,
+                None,
+                None,
+                market_factors={"unsupported": 0.8},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

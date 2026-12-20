@@ -399,12 +399,43 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .coach-summary > div { display: grid; gap: 5px; padding: 10px; border: 1px solid var(--line); border-radius: 4px; }
 .coach-summary span, .coach-record { color: var(--muted-dark); font-size: 8px; }
 .coach-summary strong { color: var(--green); font: 11px var(--mono); }
+.world-panel { margin-top: 14px; padding: 0 18px 16px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .65); }
+.world-panel > .section-heading { border-bottom: 1px solid var(--line); }
+.world-panel h3 { margin: 14px 0 8px; color: var(--muted); font: 8px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.world-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.world-list { display: grid; gap: 7px; }
+.world-news-item, .world-list-item { padding: 9px 10px; border: 1px solid var(--line); border-radius: 4px; background: rgba(15, 22, 17, .55); }
+.world-news-item time, .world-list-item small, .world-coach-item > small { color: var(--muted-dark); font-size: 8px; }
+.world-news-item p { margin: 5px 0 0; color: var(--ink); font-size: 9px; line-height: 1.55; }
+.world-list-item { display: grid; gap: 5px; }
+.world-list-item > div { display: grid; gap: 3px; }
+.world-list-item strong, .world-coach-item summary { color: var(--ink); font-size: 9px; }
+.world-list-item span { color: var(--muted); font-size: 8px; }
+.world-coach-list { margin-top: 13px; padding: 10px; border: 1px solid var(--line); border-radius: 4px; }
+.world-coach-list > summary, .world-coach-item summary { cursor: pointer; color: var(--green); font-size: 9px; }
+.world-coach-item { margin-top: 8px; padding: 9px; border: 1px solid var(--line); border-radius: 4px; }
+.world-coach-traits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 9px 0; }
+.world-coach-traits span { display: flex; justify-content: space-between; gap: 5px; color: var(--muted-dark); font-size: 8px; }
+.world-coach-traits strong { color: var(--green); font-family: var(--mono); }
 .coach-record { display: flex; justify-content: space-between; gap: 10px; margin-top: 10px; }
 .finance-club-link, .finance-unavailable, .finance-disclaimer, .finance-attribution { margin: 13px 0 0; color: var(--muted-dark); font-size: 9px; line-height: 1.6; }
 .finance-attribution { padding-top: 10px; border-top: 1px solid var(--line); }
 .academy-panel { margin-top: 14px; padding: 0 18px 16px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .65); }
 .academy-panel > .section-heading { border-bottom: 1px solid var(--line); }
 .academy-panel h3 { margin: 16px 0 7px; color: var(--ink); font-size: 10px; font-weight: 600; }
+.retirement-panel { margin-top: 14px; padding: 0 18px 17px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .65); }
+.retirement-panel > .section-heading { border-bottom: 1px solid var(--line); }
+.retirement-panel h3 { margin: 16px 0 7px; color: var(--ink); font-size: 10px; font-weight: 600; }
+.retirement-stories { display: grid; gap: 10px; }
+.retirement-story { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-left: 2px solid #d5ab61; border-radius: 4px; background: rgba(255, 255, 255, .025); }
+.retirement-story-heading, .retirement-stats { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.retirement-story-heading strong { color: var(--ink); font-size: 10px; }
+.retirement-story-heading span, .retirement-story p, .retirement-stats, .retirement-story small, .retirement-story li { color: var(--muted-dark); font-size: 8px; line-height: 1.6; }
+.retirement-story p { margin: 0; color: #e6c27f; }
+.retirement-story ul { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding-left: 13px; }
+.legacy-prospect { display: grid; gap: 4px; padding: 8px; border-left: 2px solid var(--green-dim); background: rgba(182, 242, 121, .035); }
+.legacy-prospect strong { color: var(--green); font-size: 8px; }
+.legacy-prospect span { color: var(--muted); font-size: 8px; }
 .academy-list { display: grid; }
 .academy-prospect { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 0; border-top: 1px solid rgba(255, 255, 255, .055); }
 .academy-prospect > div { min-width: 0; display: grid; gap: 4px; }
@@ -445,16 +476,43 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .market-player-info span, .market-player-info small { color: var(--muted-dark); font-size: 8px; line-height: 1.5; overflow-wrap: anywhere; }
 .market-player-actions { display: grid; flex: 0 0 auto; gap: 6px; }
 .market-player .button { padding: 8px 11px; font-size: 8px; }
+.market-offer { width: min(260px, 100%); color: var(--muted); font-size: 8px; }
+.market-offer summary { cursor: pointer; color: var(--green); }
+.market-offer form { display: grid; gap: 7px; padding-top: 8px; }
+.market-offer label { display: grid; gap: 4px; }
+.market-offer input, .market-offer select { min-width: 0; min-height: 34px; padding: 0 8px; border: 1px solid var(--line); border-radius: 4px; background: #151e18; color: var(--ink); font-size: 9px; }
+.market-offer .market-result-note { max-width: 300px; }
+.market-result-note p { margin: 0; }
+.market-result-note details { margin-top: 6px; }
 .market-interest { margin-top: 5px; padding: 9px; border-left: 2px solid var(--green-dim); background: rgba(255, 255, 255, .025); }
 .market-interest strong { color: var(--green); font: 8px var(--mono); letter-spacing: .04em; }
 .market-interest ul { display: grid; gap: 3px; margin: 6px 0 0; padding-left: 13px; color: var(--muted-dark); font-size: 8px; line-height: 1.5; }
 .market-interest details { margin-top: 5px; color: var(--muted-dark); font-size: 8px; }
 .market-interest summary { cursor: pointer; }
+.market-factor-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 8px; }
+.market-factor { min-width: 0; display: grid; gap: 3px; padding: 6px; border: 1px solid rgba(255, 255, 255, .055); border-radius: 3px; background: rgba(15, 23, 18, .45); }
+.market-factor span, .market-factor small { color: var(--muted-dark); font-size: 7px; line-height: 1.4; overflow-wrap: anywhere; }
+.market-factor strong { color: var(--ink); font: 600 8px var(--body); letter-spacing: 0; }
+.market-interest details li { overflow-wrap: anywhere; }
 .career-signal { display: grid; gap: 5px; margin-top: 8px; padding: 8px; border-left: 2px solid #d5ab61; background: rgba(213, 171, 97, .045); }
 .career-signal strong { color: #e6c27f; font: 8px var(--mono); letter-spacing: .04em; }
 .career-signal small, .career-signal ul { color: var(--muted-dark); font-size: 8px; line-height: 1.5; }
 .career-signal ul { display: grid; gap: 3px; margin: 0; padding-left: 13px; }
 .market-result-note { margin-bottom: 0; }
+.loan-panel { margin-top: 14px; padding: 0 18px 16px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .65); }
+.loan-panel > .section-heading { border-bottom: 1px solid var(--line); }
+.loan-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; margin: 14px 0; }
+.loan-form label { display: grid; gap: 5px; color: var(--muted); font: 8px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.loan-form select, .loan-form input { width: 100%; min-width: 0; min-height: 40px; padding: 0 9px; border: 1px solid var(--line); border-radius: 4px; background: #151e18; color: var(--ink); font: 10px var(--body); }
+.loan-form button { grid-column: 1 / -1; }
+.loan-list { display: grid; gap: 8px; }
+.loan-row { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 4px; background: rgba(15, 22, 17, .55); }
+.loan-row-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.loan-row-heading strong { color: var(--ink); font-size: 9px; }
+.loan-row-heading span, .loan-row p, .loan-row small { margin: 0; color: var(--muted-dark); font-size: 8px; line-height: 1.55; }
+.loan-recommendation { color: #e6c27f; font: 8px var(--mono); }
+.loan-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.loan-actions .button { padding: 7px 9px; font-size: 8px; }
 .career-calendar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
 .calendar-panel { min-width: 0; min-height: 190px; padding: 0 18px 16px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .55); }
 .calendar-panel .section-heading { gap: 12px; border-bottom: 1px solid var(--line); font-size: 8px; }
@@ -464,8 +522,41 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .calendar-event div, .timeline-event div { display: grid; gap: 5px; }
 .calendar-event strong, .timeline-event strong { font-size: 11px; font-weight: 600; }
 .calendar-event span, .timeline-event time { color: var(--muted); font-size: 10px; }
+.standings-panel { margin-top: 14px; padding: 0 18px 16px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .55); }
+.standings-panel > .section-heading { border-bottom: 1px solid var(--line); }
+.standings-scroll { overflow-x: auto; }
+.standings-panel table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.standings-panel th, .standings-panel td { padding: 9px 7px; border-bottom: 1px solid var(--line); color: var(--muted); font: 9px var(--mono); text-align: right; }
+.standings-panel thead th { color: var(--muted-dark); font-size: 8px; }
+.standings-panel tbody th { color: var(--ink); font-family: var(--body); font-weight: 600; text-align: left; }
+.standings-panel tbody td:first-child { color: var(--muted-dark); }
+.standings-user-club { background: rgba(182, 242, 121, .06); }
+.standings-user-club th, .standings-user-club td { color: var(--green) !important; }
+.standings-promoted td:first-child { color: var(--green); }
+.standings-relegated td:first-child { color: #e58b71; }
+.standings-phase td:first-child { color: var(--green-dim); }
+.standings-note { margin: 10px 0 0; color: var(--muted-dark); font-size: 9px; line-height: 1.6; }
+.competition-outcome { margin-top: 12px; padding: 12px; border-left: 2px solid var(--green); background: rgba(182, 242, 121, .06); color: var(--ink); font-size: 10px; }
+.competition-outcome p { margin: 8px 0 4px; color: var(--muted); }
+.division-overview { margin-top: 12px; padding: 0 12px 10px; border: 1px solid var(--line); border-radius: 4px; }
+.division-overview .section-heading { min-height: 34px; }
+.division-overview-row { display: grid; grid-template-columns: 90px 100px minmax(0, 1fr); gap: 10px; padding: 9px 0; border-bottom: 1px solid rgba(255, 255, 255, .055); align-items: start; }
+.division-overview-row strong { color: var(--green); font-size: 9px; }
+.division-overview-row span { color: var(--muted-dark); font: 8px var(--mono); }
+.division-overview-row small { color: var(--muted); font-size: 8px; line-height: 1.5; }
+.competition-outcome ul { display: grid; gap: 5px; margin: 0; padding-left: 16px; color: var(--muted); }
 .timeline-event { display: flex; align-items: flex-start; gap: 13px; padding: 12px 0 0; }
 .timeline-marker { width: 7px; height: 7px; flex: 0 0 auto; margin: 4px 0 0 2px; border-radius: 50%; background: var(--green-dim); box-shadow: 0 0 0 4px rgba(182, 242, 121, .07); }
+.match-report { display: grid; gap: 7px; margin-top: 7px; padding: 8px; border-left: 2px solid var(--green-dim); background: rgba(182, 242, 121, .035); }
+.match-report summary { cursor: pointer; color: var(--green); font-size: 9px; }
+.match-report > p, .match-report-team span, .match-report > small { margin: 0; color: var(--muted-dark); font-size: 8px; line-height: 1.55; }
+.match-report-team { display: grid; gap: 4px; padding-top: 6px; border-top: 1px solid var(--line); }
+.match-report-team strong { color: var(--ink); font-size: 9px; }
+.awards-panel { margin-top: 14px; padding: 0 18px 16px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .65); }
+.awards-panel > .section-heading { border-bottom: 1px solid var(--line); }
+.award-row { display: grid; gap: 4px; padding: 10px 0; border-bottom: 1px solid rgba(255, 255, 255, .055); }
+.award-row strong { color: var(--green); font-size: 9px; }
+.award-row span, .award-row small { color: var(--muted-dark); font-size: 8px; }
 .calendar-disclaimer { margin: 16px 0 0; color: var(--muted-dark); font: 9px/1.7 var(--mono); }
 .lineup-panel { margin-top: 14px; padding: 0 18px 17px; border: 1px solid var(--line); border-radius: 5px; background: rgba(21, 29, 24, .55); }
 .lineup-panel > .section-heading { border-bottom: 1px solid var(--line); }
@@ -499,6 +590,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .fitness-meter { height: 5px; overflow: hidden; border-radius: 5px; background: #28342b; }
 .fitness-meter span { height: 100%; display: block; border-radius: inherit; background: linear-gradient(90deg, #7d9d4e, var(--green)); }
 .fitness-player-meta { color: var(--muted-dark); font-family: var(--mono); font-size: 8px; }
+.fitness-injury-note { color: #e6c27f; font-size: 8px; line-height: 1.5; overflow-wrap: anywhere; }
 .fitness-note { margin: 16px 0 0; color: var(--muted-dark); font-size: 9px; line-height: 1.6; }
 
 @media (max-width: 900px) {
@@ -581,14 +673,17 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   .lineup-panel { padding-right: 13px; padding-left: 13px; }
   .lineup-player-row { grid-template-columns: minmax(0, 1fr) 120px; }
   .finance-panel { padding-right: 13px; padding-left: 13px; }
-  .coach-panel { padding-right: 13px; padding-left: 13px; }
+  .coach-panel, .world-panel { padding-right: 13px; padding-left: 13px; }
   .coach-summary { grid-template-columns: 1fr; }
   .coach-record { align-items: flex-start; flex-direction: column; }
+  .world-grid { grid-template-columns: 1fr; }
+  .world-coach-traits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .market-panel { padding-right: 13px; padding-left: 13px; }
   .academy-panel { padding-right: 13px; padding-left: 13px; }
   .b-team-panel { padding-right: 13px; padding-left: 13px; }
   .friendly-panel { padding-right: 13px; padding-left: 13px; }
   .market-player { align-items: flex-start; flex-direction: column; }
+  .market-factor-grid { grid-template-columns: 1fr; }
   .academy-prospect { align-items: flex-start; flex-direction: column; }
   .friendly-form { grid-template-columns: minmax(0, 1fr); }
   .friendly-form .friendly-estimate-note, .friendly-form .button { grid-column: auto; }

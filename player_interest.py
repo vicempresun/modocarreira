@@ -1,9 +1,38 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import unicodedata
 from datetime import date
 from typing import Any
+
+
+MARKET_FACTOR_LABELS = {
+    "salary_benefits": "Salário e benefícios",
+    "star_teammates": "Jogar ao lado de estrelas",
+    "friendship": "Vínculos com o elenco",
+    "coach_relationship": "Relação com o treinador",
+    "sporting_project": "Projeto esportivo",
+    "starting_opportunity": "Oportunidade de titularidade",
+    "favorite_club": "Clube do coração",
+    "prestige": "Prestígio e história",
+    "international_competitions": "Competições internacionais",
+    "title_prospects": "Possibilidade de títulos",
+    "squad_quality": "Qualidade do elenco",
+    "career_stage": "Momento da carreira",
+}
+MARKET_FACTOR_WEIGHTS = {
+    "salary_benefits": 0.025,
+    "star_teammates": 0.018,
+    "friendship": 0.018,
+    "coach_relationship": 0.018,
+    "sporting_project": 0.025,
+    "favorite_club": 0.025,
+    "prestige": 0.018,
+    "international_competitions": 0.025,
+    "title_prospects": 0.018,
+    "career_stage": 0.02,
+}
 
 
 def _trait(seed: str, player_id: str, name: str) -> float:
@@ -11,6 +40,19 @@ def _trait(seed: str, player_id: str, name: str) -> float:
         f"{seed}:{player_id}:market-preference-v1:{name}".encode("utf-8")
     ).digest()
     return int.from_bytes(digest[:8], "big") / (2**64 - 1)
+
+
+def simulated_club_affinity(
+    seed: str,
+    player_id: str,
+    club_id: str,
+    relationship: str,
+) -> float:
+    if not seed or not player_id or not club_id:
+        raise ValueError("A carreira, o jogador e o clube são obrigatórios.")
+    if relationship not in {"friendship", "coach_relationship", "favorite_club"}:
+        raise ValueError("O vínculo simulado é inválido.")
+    return _trait(seed, player_id, f"{relationship}:{club_id}")
 
 
 def _is_brazilian(nationality: Any) -> bool:
@@ -38,6 +80,10 @@ def player_market_preferences(
         "europe_ambition": _trait(seed, player_id, "europe-ambition"),
         "return_home_affinity": _trait(seed, player_id, "return-home-affinity"),
     }
+    preferences.update({
+        factor: _trait(seed, player_id, f"preference:{factor}")
+        for factor in MARKET_FACTOR_LABELS
+    })
     if _is_brazilian(nationality) and age is not None and 23 <= age <= 29:
         preferences["europe_ambition"] = max(
             preferences["europe_ambition"], 0.65
@@ -111,17 +157,53 @@ def evaluate_player_interest(
     relationship_influence: float | None = None,
     contract_end_date: str | None = None,
     as_of_date: str | None = None,
+    market_factors: dict[str, float | None] | None = None,
+    market_factor_origins: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     score = 0.5
     factors: list[str] = []
+    factor_details: dict[str, dict[str, Any]] = {}
     ambition = preferences["ambition"]
     stability = preferences["stability"]
+
+    def add_factor_detail(
+        key: str,
+        value: float | None,
+        origin: str,
+    ) -> None:
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0 <= value <= 1
+        ):
+            raise ValueError(f"O fator de mercado {key} deve ficar entre 0 e 1.")
+        if origin not in {"SIMULATED", "ESTIMATED", "UNAVAILABLE"}:
+            raise ValueError(f"A origem do fator de mercado {key} é inválida.")
+        assessment = (
+            "Sem dados"
+            if value is None
+            else "Favorece o destino"
+            if value >= 0.58
+            else "Favorece o clube atual"
+            if value <= 0.42
+            else "Cenários semelhantes"
+        )
+        factor_details[key] = {
+            "key": key,
+            "label": MARKET_FACTOR_LABELS[key],
+            "assessment": assessment,
+            "value": round(value, 3) if value is not None else None,
+            "origin": origin if value is not None else "UNAVAILABLE",
+        }
 
     if (
         destination_squad_strength is not None
         and current_squad_strength is not None
     ):
         strength_difference = destination_squad_strength - current_squad_strength
+        squad_quality = max(0.0, min(1.0, 0.5 + strength_difference / 40))
+        add_factor_detail("squad_quality", squad_quality, "SIMULATED")
         score += max(-1.0, min(1.0, strength_difference / 20)) * (
             0.14 + ambition * 0.08
         )
@@ -137,6 +219,12 @@ def evaluate_player_interest(
         and current_position_count is not None
     ):
         opportunity_difference = current_position_count - destination_position_count
+        starting_opportunity = max(
+            0.0, min(1.0, 0.5 + opportunity_difference / 6)
+        )
+        add_factor_detail(
+            "starting_opportunity", starting_opportunity, "SIMULATED"
+        )
         score += max(-1.0, min(1.0, opportunity_difference / 3)) * 0.12
         if opportunity_difference >= 2:
             factors.append(
@@ -150,6 +238,54 @@ def evaluate_player_interest(
             factors.append(
                 "A quantidade de atletas listados na mesma posição é semelhante."
             )
+
+    if market_factors is not None and not isinstance(market_factors, dict):
+        raise ValueError("Os fatores de mercado são inválidos.")
+    if (
+        market_factor_origins is not None
+        and not isinstance(market_factor_origins, dict)
+    ):
+        raise ValueError("As origens dos fatores de mercado são inválidas.")
+    provided_factors = market_factors or {}
+    provided_origins = market_factor_origins or {}
+    unknown_factors = (
+        set(provided_factors) | set(provided_origins)
+    ) - set(MARKET_FACTOR_LABELS)
+    if unknown_factors:
+        raise ValueError("A avaliação recebeu fatores de mercado desconhecidos.")
+    for key in MARKET_FACTOR_LABELS:
+        if key in factor_details:
+            continue
+        value = provided_factors.get(key)
+        origin = provided_origins.get(
+            key, "SIMULATED" if value is not None else "UNAVAILABLE"
+        )
+        add_factor_detail(key, value, origin)
+        if key in {"squad_quality", "starting_opportunity"}:
+            continue
+        if value is not None:
+            preference = preferences.get(key, 0.5)
+            if (
+                isinstance(preference, bool)
+                or not isinstance(preference, (int, float))
+                or not math.isfinite(preference)
+                or not 0 <= preference <= 1
+            ):
+                raise ValueError(f"A preferência simulada {key} é inválida.")
+            score += (
+                (value - 0.5)
+                * MARKET_FACTOR_WEIGHTS[key]
+                * (0.65 + preference * 0.7)
+            )
+            factors.append(
+                f"{MARKET_FACTOR_LABELS[key]}: "
+                f"{factor_details[key]['assessment'].lower()} "
+                f"({origin.lower()})."
+            )
+
+    for key in MARKET_FACTOR_LABELS:
+        if key not in factor_details:
+            add_factor_detail(key, None, "UNAVAILABLE")
 
     if stability >= 0.75:
         score -= 0.08
@@ -238,8 +374,9 @@ def evaluate_player_interest(
     limitations = [
         "Preferências individuais são simuladas e não descrevem fatos biográficos.",
         "Posição e força do elenco são aproximações; não representam minutos garantidos.",
-        "Relações pessoais e carreira internacional só entram quando registradas por fonte ou no save.",
-        "Validade jurídica do contrato, janela, remuneração, estabilidade financeira e consentimento não foram avaliados.",
+        "Salário, vínculos pessoais, treinador, torcida, prestígio, títulos e momento esportivo podem usar estimativas do save; não são fatos biográficos ou garantias.",
+        "Não há salário individual, proposta contratual, orçamento transferível nem confirmação de competições internacionais para todos os clubes.",
+        "Validade jurídica do contrato, janela, remuneração real e consentimento não foram avaliados.",
     ]
     if contract_end_date is None:
         limitations.append(
@@ -257,7 +394,10 @@ def evaluate_player_interest(
         "status": status,
         "confidence": "BAIXA",
         "origin": "SIMULATED",
-        "model_version": "1",
+        "model_version": "2",
         "factors": factors,
+        "factor_details": [
+            factor_details[key] for key in MARKET_FACTOR_LABELS
+        ],
         "limitations": limitations,
     }
